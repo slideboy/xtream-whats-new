@@ -80,6 +80,7 @@ services:
       XTREAM_PROVIDER_URL: "${XTREAM_PROVIDER_URL}"
       XTREAM_USERNAME: "${XTREAM_USERNAME}"
       XTREAM_PASSWORD: "${XTREAM_PASSWORD}"
+      TMDB_API_READ_ACCESS_TOKEN: "${TMDB_API_READ_ACCESS_TOKEN:-}"
       SMTP_USERNAME: "${SMTP_USERNAME:-}"
       SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
       TZ: "${TZ:-Europe/Paris}"
@@ -114,9 +115,12 @@ Optional variables:
 ```env
 XTREAM_WHATS_NEW_PORT=36401
 TZ=Europe/Paris
+TMDB_API_READ_ACCESS_TOKEN=
 SMTP_USERNAME=
 SMTP_PASSWORD=
 ```
+
+`TMDB_API_READ_ACCESS_TOKEN` is optional. Set it to your TMDb API Read Access Token (Bearer token) to enable poster artwork and metadata enrichment. Leave it empty to run without TMDb. Never commit your token.
 
 `XTREAM_PROVIDER_URL`, `XTREAM_USERNAME`, and `XTREAM_PASSWORD` are required.
 
