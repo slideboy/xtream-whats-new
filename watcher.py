@@ -9801,7 +9801,7 @@ document.querySelectorAll('.mini-select').forEach(btn => {{
         if (chosen !== poster || !poster.isConnected) return;
         let msg = '';
         if (data.status === 'found') msg = data.synopsis;
-        else if (data.status === 'unconfigured') msg = UI_LANG === 'fr' ? 'TMDb non configuré : renseignez la variable TMDB_API_READ_ACCESS_TOKEN dans la configuration de votre conteneur Docker.' : 'TMDb is not configured: set the TMDB_API_READ_ACCESS_TOKEN environment variable in your Docker container configuration.';
+        else if (data.status === 'unconfigured') msg = UI_LANG === 'fr' ? 'TMDb non configuré : renseignez la variable TMDB_API_READ_ACCESS_TOKEN dans la configuration de votre conteneur Docker, puis recréez le conteneur pour appliquer la modification.' : 'TMDb is not configured: set the TMDB_API_READ_ACCESS_TOKEN environment variable in your Docker container configuration, then recreate the container to apply the change.';
         else if (data.status === 'unavailable') msg = UI_LANG === 'fr' ? 'Service TMDB momentanément indisponible.' : 'TMDB is temporarily unavailable.';
         else msg = UI_LANG === 'fr' ? 'Aucun synopsis fiable disponible pour ce titre.' : 'No reliable synopsis available for this title.';
         display(poster, msg, data.status === 'found' ? `Source : TMDB${{data.synopsis_language === 'en-US' && UI_LANG === 'fr' ? ' (anglais)' : ''}}` : '');
