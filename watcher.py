@@ -22,6 +22,7 @@ VACUUM_MIN_INTERVAL_DAYS = 30
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 import html
@@ -37,7 +38,7 @@ EMAIL_CHECK_SECONDS = 15
 EMAIL_RETRY_MINUTES = 10
 
 APP_NAME = "Xtream What's New"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10-dev"
 APP_USER_AGENT = f"Mozilla/5.0 Xtream-Whats-New/{APP_VERSION}"
 
 def utc_now():
@@ -817,6 +818,21 @@ def init_db():
 
         CREATE INDEX IF NOT EXISTS idx_events_detected ON events(detected_at DESC);
 
+        -- G2.5 : synopsis TMDb chargés à la demande (sans changer les événements).
+        CREATE TABLE IF NOT EXISTS tmdb_synopsis_cache (
+            content_kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            language TEXT NOT NULL,
+            tmdb_id INTEGER,
+            synopsis TEXT NOT NULL DEFAULT '',
+            synopsis_language TEXT NOT NULL DEFAULT '',
+            poster_path TEXT NOT NULL DEFAULT '',
+            poster_checked INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'missing',
+            fetched_at TEXT NOT NULL,
+            PRIMARY KEY(content_kind, item_id, language)
+        );
+
         CREATE TABLE IF NOT EXISTS movie_id_changes (
             change_id INTEGER PRIMARY KEY AUTOINCREMENT,
             old_id TEXT NOT NULL,
@@ -864,6 +880,10 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_categories_kind ON categories(kind);
         """)
 
+        # G2.5b : colonnes additives dans le cache TMDb existant.
+        ensure_column(c, "tmdb_synopsis_cache", "poster_path", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(c, "tmdb_synopsis_cache", "poster_checked", "INTEGER NOT NULL DEFAULT 0")
+
         # Migrations non destructives pour une base v2/v3 existante.
         ensure_column(c, "movies", "active", "INTEGER NOT NULL DEFAULT 1")
         ensure_column(c, "movies", "missing_count", "INTEGER NOT NULL DEFAULT 0")
@@ -872,6 +892,7 @@ def init_db():
         ensure_column(c, "movies", "year", "INTEGER")
         ensure_column(c, "movies", "tmdb_id", "TEXT")
         ensure_column(c, "movies", "imdb_id", "TEXT")
+        ensure_column(c, "movies", "poster_url", "TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS idx_movies_tmdb_id ON movies(tmdb_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_movies_imdb_id ON movies(imdb_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_movies_title_year ON movies(normalized_name,year)")
@@ -901,6 +922,7 @@ def init_db():
         ensure_column(c, "series", "normalized_name", "TEXT")
         ensure_column(c, "series", "year", "INTEGER")
         ensure_column(c, "series", "tmdb_id", "TEXT")
+        ensure_column(c, "series", "poster_url", "TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS idx_series_tmdb_id ON series(tmdb_id)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_series_title_year ON series(normalized_name,year)")
 
@@ -2966,6 +2988,52 @@ def save_category_settings(conn, form):
         EMAIL_WAKE.set()
 
 
+
+# G1.4b.1 - Normalisation multi-fournisseurs des affiches
+def poster_url_from_item(item, kind="movie"):
+    """Extrait une URL facultative sans effectuer de requête réseau."""
+    if not isinstance(item, dict):
+        return ""
+
+    if kind == "series":
+        fields = (
+            "cover_big", "cover", "poster",
+            "stream_icon", "movie_image", "image"
+        )
+    else:
+        fields = (
+            "stream_icon", "movie_image", "cover_big",
+            "cover", "poster", "image"
+        )
+
+    for field in fields:
+        value = item.get(field)
+
+        if not isinstance(value, str):
+            continue
+
+        value = value.strip()
+        if not value or len(value) > 2048:
+            continue
+
+        if any(ch.isspace() for ch in value):
+            continue
+
+        try:
+            parsed = urlparse(value)
+            if (
+                parsed.scheme in ("http", "https")
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+            ):
+                return value
+        except ValueError:
+            continue
+
+    return ""
+
+
 def item_category_ids(item):
     out = set()
     cid = item.get("category_id")
@@ -2992,7 +3060,7 @@ def item_is_activation_baseline(item, category_map, pending_category_ids):
 def fetch_items_global_or_by_category(action, category_map):
     try:
         data = api(action)
-        if isinstance(data, list):
+        if isinstance(data, list) and (data or not category_map):
             return data
     except Exception:
         pass
@@ -3247,19 +3315,35 @@ def process_pending_series(conn, scan_errors=None, monitored_categories=None):
             """, (sid,)).fetchall()
             old_ids = {r["episode_id"] for r in old_rows}
 
-            # Pour une nouvelle série, mémoriser son contenu initial dans
-            # l'événement "series" sans créer de faux événements épisodes.
+            # Pour une nouvelle série, mémoriser précisément son contenu
+            # initial par saison sans créer de faux événements épisodes.
             if int(s["is_new"]) and current_eps:
-                season_numbers = sorted({
-                    int(e["season"])
-                    for e in current_eps
-                    if int(e.get("season") or 0) > 0
-                })
-                episode_total = len(current_eps)
+                initial_by_season = {}
 
-                if season_numbers:
-                    season_csv = ",".join(str(x) for x in season_numbers)
-                    initial_summary = f"__series_initial__:{season_csv}:{episode_total}"
+                for episode in current_eps:
+                    season_num = int(episode.get("season") or 0)
+                    episode_num = int(episode.get("episode_num") or 0)
+
+                    if season_num > 0 and episode_num > 0:
+                        initial_by_season.setdefault(season_num, set()).add(episode_num)
+
+                if initial_by_season:
+                    encoded_seasons = []
+
+                    for season_num in sorted(initial_by_season):
+                        episode_csv = ",".join(
+                            str(x)
+                            for x in sorted(initial_by_season[season_num])
+                        )
+                        encoded_seasons.append(
+                            f"{season_num}={episode_csv}"
+                        )
+
+                    initial_summary = (
+                        "__series_initial_v2__:"
+                        + ";".join(encoded_seasons)
+                    )
+
                     conn.execute("""
                         UPDATE events
                         SET subtitle=?
@@ -3466,6 +3550,7 @@ def sync_once():
                     if safe_text(x.get("stream_id") or x.get("id"))
                 }
 
+                movie_poster_updates = []
                 for m in vod_items:
                     mid = safe_text(m.get("stream_id") or m.get("id"))
                     if not mid:
@@ -3481,6 +3566,13 @@ def sync_once():
                     )
 
                     row = conn.execute("SELECT * FROM movies WHERE id=?", (mid,)).fetchone()
+
+                    poster_url = poster_url_from_item(m, "movie")
+                    if poster_url and (
+                        row is None
+                        or safe_text(row["poster_url"]) != poster_url
+                    ):
+                        movie_poster_updates.append((poster_url, mid))
 
                     if row is None:
                         old_row = None
@@ -3592,6 +3684,7 @@ def sync_once():
                     if safe_text(x.get("series_id") or x.get("id"))
                 }
 
+                series_poster_updates = []
                 for s in series_items:
                     sid = safe_text(s.get("series_id") or s.get("id"))
                     if not sid:
@@ -3607,6 +3700,13 @@ def sync_once():
                         missing_lm += 1
 
                     row = conn.execute("SELECT * FROM series WHERE id=?", (sid,)).fetchone()
+
+                    poster_url = poster_url_from_item(s, "series")
+                    if poster_url and (
+                        row is None
+                        or safe_text(row["poster_url"]) != poster_url
+                    ):
+                        series_poster_updates.append((poster_url, sid))
                     series_reassociated = False
 
                     activation_baseline = item_is_activation_baseline(
@@ -3752,6 +3852,21 @@ def sync_once():
                             identity.get("tmdb_id"),sid
                         ))
 
+
+                # G1.4b.2 - Stockage des affiches pendant le scan
+                # Aucune requête réseau ni écriture si l'URL est inchangée.
+                if movie_poster_updates:
+                    conn.executemany(
+                        "UPDATE movies SET poster_url=? WHERE id=?",
+                        movie_poster_updates
+                    )
+
+                if series_poster_updates:
+                    conn.executemany(
+                        "UPDATE series SET poster_url=? WHERE id=?",
+                        series_poster_updates
+                    )
+
                 # Les catégories nouvellement activées viennent maintenant d'être
                 # absorbées comme état de référence. Aux scans suivants, leurs
                 # ajouts seront donc de vraies nouveautés.
@@ -3876,6 +3991,256 @@ def fmt_dt_short(value):
     except Exception:
         return safe_text(value)
 
+
+# G2.5 : TMDb, uniquement à la demande depuis les affiches des nouveautés.
+# Identifiants/API dans .env.dev (TMDB_API_READ_ACCESS_TOKEN), jamais dans SQLite.
+TMDB_API_BASE = "https://api.themoviedb.org/3"
+TMDB_CACHE_DAYS = 150       # Durée limitée : ne pas conserver les données indéfiniment.
+TMDB_NEGATIVE_CACHE_HOURS = 24
+
+
+def tmdb_clean_title(value):
+    """Retire uniquement les étiquettes techniques usuelles des fournisseurs."""
+    title = clean_display_title(value).strip()
+    title = re.sub(r"\s*[\[(](?:MULTI|UHD|4K|FHD|HD|VOSTFR|VF|VOST|1080P|720P|2160P)[\])]\s*", " ", title, flags=re.I)
+    title = re.sub(r"\s+", " ", title).strip()
+    return title
+
+
+def tmdb_title_key(value):
+    title = tmdb_clean_title(value)
+    title = unicodedata.normalize("NFKD", title).casefold()
+    title = "".join(c for c in title if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[a-z0-9]+", title))
+
+
+def tmdb_http_json(path, params, token):
+    """Chemin TMDb fixe; jamais d'URL arbitraire issue du navigateur."""
+    url = TMDB_API_BASE + path + ("?" + urlencode(params) if params else "")
+    request = Request(url, headers={
+        "Authorization": "Bearer " + token,
+        "Accept": "application/json",
+        "User-Agent": APP_USER_AGENT,
+    })
+    with urlopen(request, timeout=7) as response:
+        return json.loads(response.read(600000).decode("utf-8"))
+
+
+def tmdb_match_result(items, title, year=None, kind="movie"):
+    """Écarte les titres approximatifs ou les correspondances ambiguës."""
+    wanted = tmdb_title_key(title)
+    if len(wanted) < 3:
+        return None
+    candidates = []
+    for item in items[:20]:
+        names = [item.get("title"), item.get("original_title")] if kind == "movie" else [item.get("name"), item.get("original_name")]
+        if wanted not in {tmdb_title_key(name) for name in names}:
+            continue
+        date = str(item.get("release_date" if kind == "movie" else "first_air_date") or "")
+        if year and date[:4].isdigit() and abs(int(date[:4]) - int(year)) > 1:
+            continue
+        candidates.append(item)
+    # Deux éditions/remakes homonymes sans année certaine => pas de synopsis erroné.
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def tmdb_valid_poster_path(value):
+    """N'accepte qu'un nom d'affiche TMDb, jamais une URL arbitraire."""
+    path = safe_text(value).strip()
+    return path if re.fullmatch(r"/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)", path, re.I) else ""
+
+
+def tmdb_poster_url(path):
+    path = tmdb_valid_poster_path(path)
+    return "https://image.tmdb.org/t/p/w342" + path if path else ""
+
+
+def tmdb_query_synopsis(kind, title, year, tmdb_id, imdb_id, language, token):
+    """Retourne un résumé fiable ou None; aucune opération sur le fournisseur Xtream."""
+    path_kind = "movie" if kind == "movie" else "tv"
+    result = None
+    lookup_id = int(tmdb_id) if str(tmdb_id or "").isdigit() and int(tmdb_id) > 0 else None
+    params = {"language": "fr-FR" if language == "fr" else "en-US"}
+    if lookup_id:
+        result = tmdb_http_json(f"/{path_kind}/{lookup_id}", params, token)
+        names = [result.get("title"), result.get("original_title")] if kind == "movie" else [result.get("name"), result.get("original_name")]
+        if tmdb_title_key(title) not in {tmdb_title_key(name) for name in names}:
+            return None
+    else:
+        if kind == "movie" and re.fullmatch(r"tt\d{5,12}", str(imdb_id or "")):
+            found = tmdb_http_json(f"/find/{imdb_id}", {**params, "external_source":"imdb_id"}, token)
+            result = tmdb_match_result(found.get("movie_results", []), title, year, kind)
+        if result is None:
+            query = tmdb_clean_title(title)
+            if not query:
+                return None
+            search = tmdb_http_json(f"/search/{path_kind}", {"query":query, **params, "include_adult":"false"}, token)
+            result = tmdb_match_result(search.get("results", []), title, year, kind)
+        if result is None:
+            return None
+        lookup_id = result.get("id")
+    if not lookup_id or not str(lookup_id).isdigit():
+        return None
+    overview = str(result.get("overview") or "").strip() if isinstance(result, dict) else ""
+    # Le résultat de recherche contient généralement déjà le synopsis.
+    overview_language = params["language"]
+    if not overview:
+        details = tmdb_http_json(f"/{path_kind}/{int(lookup_id)}", params, token)
+        overview = str(details.get("overview") or "").strip()
+    if not overview and language == "fr":
+        details_en = tmdb_http_json(f"/{path_kind}/{int(lookup_id)}", {"language":"en-US"}, token)
+        overview = str(details_en.get("overview") or "").strip()
+        overview_language = "en-US"
+    # Une correspondance exacte peut posséder une affiche sans synopsis.
+    # On la conserve pour le remplacement des images manquantes.
+    raw_poster = str(result.get("poster_path") or "") if isinstance(result, dict) else ""
+    if not raw_poster and 'details' in locals():
+        raw_poster = str(details.get("poster_path") or "")
+    if not raw_poster and 'details_en' in locals():
+        raw_poster = str(details_en.get("poster_path") or "")
+    poster_path = tmdb_valid_poster_path(raw_poster)
+    return {"synopsis":overview[:5000], "tmdb_id":int(lookup_id),
+            "synopsis_language":overview_language if overview else "",
+            "poster_path":poster_path}
+
+
+def tmdb_synopsis_for_item(kind, item_id, language="fr"):
+    """Une seule recherche à la demande; cache partagé dans la base existante."""
+    if kind not in ("movie", "series") or not item_id or len(item_id) > 128:
+        return {"ok":False, "status":"invalid"}
+    language = "en" if language == "en" else "fr"
+    table = "movies" if kind == "movie" else "series"
+    with db() as conn:
+        row = conn.execute(f"SELECT id,name,year,tmdb_id{', imdb_id' if kind == 'movie' else ''} FROM {table} WHERE id=? LIMIT 1", (item_id,)).fetchone()
+        if row is None:
+            return {"ok":False, "status":"unknown"}
+        cached = conn.execute("""
+            SELECT tmdb_id,synopsis,synopsis_language,status,fetched_at,poster_path,poster_checked
+            FROM tmdb_synopsis_cache
+            WHERE content_kind=? AND item_id=? AND language=?
+        """, (kind, item_id, language)).fetchone()
+
+    now = utc_now()
+    if cached:
+        try:
+            saved_at = datetime.fromisoformat(cached["fetched_at"])
+            if saved_at.tzinfo is None:
+                saved_at = saved_at.replace(tzinfo=timezone.utc)
+            ttl = timedelta(days=TMDB_CACHE_DAYS) if cached["status"] == "found" else timedelta(hours=TMDB_NEGATIVE_CACHE_HOURS)
+            if now - saved_at < ttl:
+                if cached["status"] == "found":
+                    return {"ok":True, "status":"found", "synopsis":cached["synopsis"], "synopsis_language":cached["synopsis_language"], "source":"TMDB", "cached":True}
+                return {"ok":True, "status":"missing", "synopsis":"", "cached":True}
+        except (ValueError, TypeError):
+            pass
+
+    token = env_text("TMDB_API_READ_ACCESS_TOKEN").strip()
+    if not token:
+        return {"ok":False, "status":"unconfigured"}
+    try:
+        result = tmdb_query_synopsis(kind, row["name"], row["year"], row["tmdb_id"], row["imdb_id"] if kind == "movie" else "", language, token)
+    except (HTTPError, URLError, TimeoutError, ValueError, OSError):
+        # Un échec réseau, 401 ou 429 ne doit pas produire un faux résultat négatif.
+        return {"ok":False, "status":"unavailable"}
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO tmdb_synopsis_cache(
+                content_kind,item_id,language,tmdb_id,synopsis,synopsis_language,
+                poster_path,poster_checked,status,fetched_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(content_kind,item_id,language) DO UPDATE SET
+                tmdb_id=excluded.tmdb_id, synopsis=excluded.synopsis,
+                synopsis_language=excluded.synopsis_language,
+                poster_path=excluded.poster_path, poster_checked=excluded.poster_checked,
+                status=excluded.status, fetched_at=excluded.fetched_at
+        """, (kind,item_id,language,result["tmdb_id"] if result else None,
+              result["synopsis"] if result else "",result["synopsis_language"] if result else "",
+              result.get("poster_path", "") if result else "", 1,
+              "found" if result and result["synopsis"] else "missing", now.isoformat()))
+        # Purger périodiquement les anciennes données conservées dans SQLite.
+        conn.execute("DELETE FROM tmdb_synopsis_cache WHERE fetched_at < ?", ((now - timedelta(days=TMDB_CACHE_DAYS)).isoformat(),))
+        conn.commit()
+    if result and result["synopsis"]:
+        return {"ok":True,"status":"found","synopsis":result["synopsis"],"source":"TMDB","synopsis_language":result["synopsis_language"],"cached":False}
+    return {"ok":True,"status":"missing","synopsis":"", "cached":False}
+
+
+def tmdb_poster_for_item(kind, item_id, language="fr"):
+    """Affiche de secours, uniquement sur demande du navigateur.
+
+    L'affiche Xtream reste toujours prioritaire. Cette fonction ne se déclenche
+    que si son URL manque ou si le navigateur n'a pas pu la charger.
+    """
+    if kind not in ("movie", "series") or not item_id or len(item_id) > 128:
+        return {"ok":False, "status":"invalid"}
+    language = "en" if language == "en" else "fr"
+    table = "movies" if kind == "movie" else "series"
+    with db() as conn:
+        row = conn.execute(
+            f"SELECT name,year,tmdb_id{', imdb_id' if kind == 'movie' else ''} FROM {table} WHERE id=? LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        if row is None:
+            return {"ok":False, "status":"unknown"}
+        cached = conn.execute("""
+            SELECT tmdb_id,synopsis,synopsis_language,poster_path,poster_checked,
+                   status,fetched_at
+            FROM tmdb_synopsis_cache
+            WHERE content_kind=? AND item_id=? AND language=?
+        """, (kind,item_id,language)).fetchone()
+
+    now = utc_now()
+    if cached and cached["poster_checked"]:
+        try:
+            saved_at = datetime.fromisoformat(cached["fetched_at"])
+            if saved_at.tzinfo is None:
+                saved_at = saved_at.replace(tzinfo=timezone.utc)
+            # Affiche trouvée : même durée que le synopsis. Échec : nouvel essai
+            # possible le lendemain, sans sollicitations répétées.
+            ttl = timedelta(days=TMDB_CACHE_DAYS) if cached["poster_path"] else timedelta(hours=TMDB_NEGATIVE_CACHE_HOURS)
+            if now - saved_at < ttl:
+                url = tmdb_poster_url(cached["poster_path"])
+                return {"ok":True,"status":"found" if url else "missing","poster_url":url,"cached":True}
+        except (ValueError,TypeError):
+            pass
+
+    token = env_text("TMDB_API_READ_ACCESS_TOKEN").strip()
+    if not token:
+        return {"ok":False,"status":"unconfigured"}
+    # Réutiliser l'identifiant d'une recherche de synopsis déjà mémorisée :
+    # pas de deuxième recherche par titre lorsqu'on connaît le bon film.
+    known_tmdb_id = cached["tmdb_id"] if cached and cached["tmdb_id"] else row["tmdb_id"]
+    try:
+        result = tmdb_query_synopsis(
+            kind,row["name"],row["year"],known_tmdb_id,
+            row["imdb_id"] if kind == "movie" else "",language,token)
+    except (HTTPError,URLError,TimeoutError,ValueError,OSError):
+        return {"ok":False,"status":"unavailable"}
+    path = tmdb_valid_poster_path(result.get("poster_path", "") if result else "")
+    synopsis = result.get("synopsis", "") if result else ""
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO tmdb_synopsis_cache(
+                content_kind,item_id,language,tmdb_id,synopsis,synopsis_language,
+                poster_path,poster_checked,status,fetched_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(content_kind,item_id,language) DO UPDATE SET
+                tmdb_id=COALESCE(excluded.tmdb_id,tmdb_synopsis_cache.tmdb_id),
+                synopsis=CASE WHEN excluded.synopsis<>'' THEN excluded.synopsis ELSE tmdb_synopsis_cache.synopsis END,
+                synopsis_language=CASE WHEN excluded.synopsis_language<>'' THEN excluded.synopsis_language ELSE tmdb_synopsis_cache.synopsis_language END,
+                poster_path=excluded.poster_path,
+                poster_checked=1,
+                status=CASE WHEN excluded.synopsis<>'' OR tmdb_synopsis_cache.synopsis<>'' THEN 'found' ELSE 'missing' END,
+                fetched_at=excluded.fetched_at
+        """,(kind,item_id,language,result["tmdb_id"] if result else None,
+             synopsis,result.get("synopsis_language", "") if result else "",
+             path,1,"found" if synopsis else "missing",now.isoformat()))
+        conn.commit()
+    url = tmdb_poster_url(path)
+    return {"ok":True,"status":"found" if url else "missing","poster_url":url,"cached":False}
+
+
 def render_page(days):
     days = days if days in (1, 7, 30) else 1
 
@@ -3890,9 +4255,22 @@ def render_page(days):
     with LOCK:
         with db() as conn:
             events = conn.execute("""
-                SELECT * FROM events
-                WHERE detected_at >= ?
-                ORDER BY detected_at DESC
+                SELECT e.*,
+                       CASE
+                           WHEN e.kind = 'movie'
+                               THEN COALESCE(m.poster_url, '')
+                           WHEN e.kind IN ('series', 'episode')
+                               THEN COALESCE(s.poster_url, '')
+                           ELSE ''
+                       END AS poster_url
+                FROM events e
+                LEFT JOIN movies m
+                    ON e.kind = 'movie' AND m.id = e.item_id
+                LEFT JOIN series s
+                    ON e.kind IN ('series', 'episode')
+                    AND s.id = e.item_id
+                WHERE e.detected_at >= ?
+                ORDER BY e.detected_at DESC
             """, (cutoff_iso,)).fetchall()
 
             meta = {
@@ -4045,7 +4423,7 @@ def render_page(days):
             body = ''.join(panels)
 
         return f'''
-<div id="settingsModal" class="modal" aria-hidden="true">
+<div id="settingsModal" class="modal xwn-settings-page" aria-hidden="true">
   <div class="modal-card">
     <div class="modal-head">
       <div><div class="eyebrow">{L("Configuration", "Configuration")}</div><h2>⚙️ {L("Pays et catégories", "Countries and categories")}</h2></div>
@@ -4103,7 +4481,6 @@ def render_page(days):
             <div class="eyebrow">{L("Base de données", "Database")}</div>
             <h3>💾 {L("Sauvegarde automatique", "Automatic backup")}</h3>
           </div>
-          <button type="button" class="backup-now-btn" id="runBackupNow">{L("Sauvegarder maintenant", "Back up now")}</button>
         </div>
         <div class="backup-grid">
           <label class="backup-toggle">
@@ -4207,6 +4584,13 @@ def render_page(days):
           {L("Les identifiants SMTP sont lus exclusivement depuis le fichier .env et ne sont jamais enregistrés dans SQLite.", "SMTP credentials are read exclusively from the .env file and are never stored in SQLite.")}
         </div>
       </section>
+      <div class="xwn-tmdb-credits">
+        <strong>{L("Crédits des données", "Data credits")}</strong>
+        <p><a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB2aWV3Qm94PSIwIDAgMTkwLjI0IDgxLjUyIj48ZGVmcz48c3R5bGU+LmNscy0xe2ZpbGw6dXJsKCNsaW5lYXItZ3JhZGllbnQpO308L3N0eWxlPjxsaW5lYXJHcmFkaWVudCBpZD0ibGluZWFyLWdyYWRpZW50IiB5MT0iNDAuNzYiIHgyPSIxOTAuMjQiIHkyPSI0MC43NiIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzkwY2VhMSIvPjxzdG9wIG9mZnNldD0iMC41NiIgc3RvcC1jb2xvcj0iIzNjYmVjOSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzAwYjNlNSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjx0aXRsZT5UTURCPC90aXRsZT48ZyBpZD0iTGF5ZXJfMiIgZGF0YS1uYW1lPSJMYXllciAyIj48ZyBpZD0iTGF5ZXJfMS0yIiBkYXRhLW5hbWU9IkxheWVyIDEiPjxwYXRoIGNsYXNzPSJjbHMtMSIgZD0iTTEwNS42NywzNi4wNmg2Ni45QTE3LjY3LDE3LjY3LDAsMCwwLDE5MC4yNCwxOC40aDBBMTcuNjcsMTcuNjcsMCwwLDAsMTcyLjU3LjczaC02Ni45QTE3LjY3LDE3LjY3LDAsMCwwLDg4LDE4LjRoMEExNy42NywxNy42NywwLDAsMCwxMDUuNjcsMzYuMDZabS04OCw0NWg3Ni45QTE3LjY3LDE3LjY3LDAsMCwwLDExMi4yNCw2My40aDBBMTcuNjcsMTcuNjcsMCwwLDAsOTQuNTcsNDUuNzNIMTcuNjdBMTcuNjcsMTcuNjcsMCwwLDAsMCw2My40SDBBMTcuNjcsMTcuNjcsMCwwLDAsMTcuNjcsODEuMDZaTTEwLjQxLDM1LjQyaDcuOFY2LjkyaDEwLjFWMEguMzF2Ni45aDEwLjFabTI4LjEsMGg3LjhWOC4yNWguMWw5LDI3LjE1aDZsOS4zLTI3LjE1aC4xVjM1LjRoNy44VjBINjYuNzZsLTguMiwyMy4xaC0uMUw1MC4zMSwwSDM4LjUxWk0xNTIuNDMsNTUuNjdhMTUuMDcsMTUuMDcsMCwwLDAtNC41Mi01LjUyLDE4LjU3LDE4LjU3LDAsMCwwLTYuNjgtMy4wOCwzMy41NCwzMy41NCwwLDAsMC04LjA3LTFoLTExLjd2MzUuNGgxMi43NWEyNC41OCwyNC41OCwwLDAsMCw3LjU1LTEuMTVBMTkuMzQsMTkuMzQsMCwwLDAsMTQ4LjExLDc3YTE2LjI3LDE2LjI3LDAsMCwwLDQuMzctNS41LDE2LjkxLDE2LjkxLDAsMCwwLDEuNjMtNy41OEExOC41LDE4LjUsMCwwLDAsMTUyLjQzLDU1LjY3Wk0xNDUsNjguNkE4LjgsOC44LDAsMCwxLDE0Mi4zNiw3MmExMC43LDEwLjcsMCwwLDEtNCwxLjgyLDIxLjU3LDIxLjU3LDAsMCwxLTUsLjU1aC00LjA1di0yMWg0LjZhMTcsMTcsMCwwLDEsNC42Ny42MywxMS42NiwxMS42NiwwLDAsMSwzLjg4LDEuODdBOS4xNCw5LjE0LDAsMCwxLDE0NSw1OWE5Ljg3LDkuODcsMCwwLDEsMSw0LjUyQTExLjg5LDExLjg5LDAsMCwxLDE0NSw2OC42Wm00NC42My0uMTNhOCw4LDAsMCwwLTEuNTgtMi42MkE4LjM4LDguMzgsMCwwLDAsMTg1LjYzLDY0YTEwLjMxLDEwLjMxLDAsMCwwLTMuMTctMXYtLjFhOS4yMiw5LjIyLDAsMCwwLDQuNDItMi44Miw3LjQzLDcuNDMsMCwwLDAsMS42OC01LDguNDIsOC40MiwwLDAsMC0xLjE1LTQuNjUsOC4wOSw4LjA5LDAsMCwwLTMtMi43MiwxMi41NiwxMi41NiwwLDAsMC00LjE4LTEuMywzMi44NCwzMi44NCwwLDAsMC00LjYyLS4zM2gtMTMuMnYzNS40aDE0LjVhMjIuNDEsMjIuNDEsMCwwLDAsNC43Mi0uNSwxMy41MywxMy41MywwLDAsMCw0LjI4LTEuNjUsOS40Miw5LjQyLDAsMCwwLDMuMS0zLDguNTIsOC41MiwwLDAsMCwxLjItNC42OEE5LjM5LDkuMzksMCwwLDAsMTg5LjY2LDY4LjQ3Wk0xNzAuMjEsNTIuNzJoNS4zYTEwLDEwLDAsMCwxLDEuODUuMTgsNi4xOCw2LjE4LDAsMCwxLDEuNy41NywzLjM5LDMuMzksMCwwLDEsMS4yMiwxLjEzLDMuMjIsMy4yMiwwLDAsMSwuNDgsMS44MiwzLjYzLDMuNjMsMCwwLDEtLjQzLDEuOCwzLjQsMy40LDAsMCwxLTEuMTIsMS4yLDQuOTIsNC45MiwwLDAsMS0xLjU4LjY1LDcuNTEsNy41MSwwLDAsMS0xLjc3LjJoLTUuNjVabTExLjcyLDIwYTMuOSwzLjksMCwwLDEtMS4yMiwxLjMsNC42NCw0LjY0LDAsMCwxLTEuNjguNyw4LjE4LDguMTgsMCwwLDEtMS44Mi4yaC03di04aDUuOWExNS4zNSwxNS4zNSwwLDAsMSwyLC4xNSw4LjQ3LDguNDcsMCwwLDEsMi4wNS41NSw0LDQsMCwwLDEsMS41NywxLjE4LDMuMTEsMy4xMSwwLDAsMSwuNjMsMkEzLjcxLDMuNzEsMCwwLDEsMTgxLjkzLDcyLjcyWiIvPjwvZz48L2c+PC9zdmc+" alt="TMDB">The Movie Database (TMDB)</a></p>
+        <p>{L("Ce produit utilise l’API TMDB, mais n’est ni approuvé ni certifié par TMDB.", "This product uses the TMDB API but is not endorsed or certified by TMDB.")}</p>
+        <p lang="en" {L("", "hidden")}>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+        <p>{L("Les synopsis sont consultés à la demande et mis en cache temporairement.", "Synopses are retrieved on demand and cached temporarily.")}</p>
+      </div>
       <div class="modal-actions">
         <button type="button" class="secondary-btn" id="cancelSettings">{L("Annuler", "Cancel")}</button>
         <button type="submit" class="save-btn">{L("Enregistrer", "Save")}</button>
@@ -4282,6 +4666,30 @@ def render_page(days):
             if event_day.year != today.year:
                 label += f" {event_day.year}"
         return event_day.isoformat(), label
+
+    def media_poster(poster_url, kind="", item_id="", title=""):
+        """Seule l'affiche réagit au survol; jamais l'ensemble de la carte."""
+        url = safe_text(poster_url).strip()
+        image = (
+            f'<img src="{html.escape(url, quote=True)}" alt="" '
+            'loading="lazy" decoding="async" referrerpolicy="no-referrer">'
+            if url.startswith(("https://", "http://")) else ""
+        )
+        if kind in ("movie", "series") and safe_text(item_id):
+            attributes = (
+                ' tabindex="0" role="button"'
+                f' data-synopsis-kind="{kind}"'
+                f' data-synopsis-id="{html.escape(safe_text(item_id), quote=True)}"'
+                f' aria-label="{html.escape(L("Synopsis de", "Synopsis for") + " " + clean_display_title(title), quote=True)}"'
+            )
+        else:
+            attributes = ""
+        return (
+            f'<div class="xwn-media-poster"{attributes}>'
+            '<span class="xwn-media-poster-fallback" aria-hidden="true">▧</span>'
+            f'{image}'
+            '</div>'
+        )
 
     def render_items(rows):
         """Transforme des événements en cartes, en regroupant les épisodes par série/jour."""
@@ -4376,6 +4784,40 @@ def render_page(days):
                     ]).lower(),
                     quote=True
                 )
+                # La recherche peut correspondre à un titre d'épisode même si
+                # la carte regroupée affiche surtout le nom de la série.
+                search_base = html.escape(
+                    " ".join([safe_text(e["title"]), raw_cat]).lower(),
+                    quote=True
+                )
+                episode_matches = []
+                for episode_event in grouped_events:
+                    subtitle_text = safe_text(episode_event["subtitle"]).strip()
+                    if not subtitle_text:
+                        continue
+                    code = _episode_code(episode_event)
+                    formatted_code = (
+                        f"S{code[0]:02d}E{code[1]:02d}" if code else ""
+                    )
+                    title_parts = re.split(r"\s+[-–—]\s+", subtitle_text, maxsplit=1)
+                    if len(title_parts) == 2 and title_parts[1].strip():
+                        episode_label = (
+                            f"{formatted_code} — {title_parts[1].strip()}"
+                            if formatted_code else title_parts[1].strip()
+                        )
+                    else:
+                        episode_label = clean_display_title(subtitle_text)
+                    episode_matches.append(
+                        '<span class="xwn-episode-search-line"'
+                        f' data-episode-search="{html.escape(subtitle_text.lower(), quote=True)}"'
+                        f'>{html.escape(episode_label)}</span>'
+                    )
+                match_details = (
+                    '<div class="xwn-episode-search-matches" hidden>'
+                    f'<span class="xwn-episode-search-caption">{L("Correspondance dans les épisodes :", "Matching episode titles:")}</span>'
+                    + "".join(episode_matches)
+                    + '</div>'
+                ) if episode_matches else ""
                 meta_bits = []
                 if episode_detail_text:
                     meta_bits.append(f'<span class="event-season">{html.escape(episode_detail_text)}</span>')
@@ -4383,14 +4825,15 @@ def render_page(days):
                 if cat:
                     meta_bits.append(f'<span class="event-category">{cat}</span>')
                 card = (
-                    f'<article class="event-card" data-filter="episode" data-event-count="{episode_count}" data-search="{searchable}">'
-                    f'<div class="event-icon">▶️</div>'
+                    f'<article class="event-card xwn-media-card" data-filter="episode" data-event-count="{episode_count}" data-search="{searchable}" data-search-base="{search_base}" data-poster="{html.escape(safe_text(e["poster_url"]), quote=True)}">'
+                    f'{media_poster(e["poster_url"], "series", e["item_id"], e["title"])}'
                     f'<div class="event-main">'
                     f'<div class="event-title-row">'
                     f'<div class="event-title">{title}</div>'
                     f'<span class="event-badge add">+{episode_count} {episode_word}</span>'
                     f'</div>'
                     f'<div class="event-meta">{" · ".join(meta_bits)}</div>'
+                    f'{match_details}'
                     f'</div>'
                     f'</article>'
                 )
@@ -4399,6 +4842,7 @@ def render_page(days):
                     "html": card,
                     "count": episode_count,
                     "filter": "episode",
+                    "category": raw_cat,
                 })
                 continue
 
@@ -4407,7 +4851,66 @@ def render_page(days):
             raw_subtitle = safe_text(e["subtitle"])
             series_initial_summary = False
 
-            if kind == "series" and raw_subtitle.startswith("__series_initial__:"):
+            if kind == "series" and raw_subtitle.startswith("__series_initial_v2__:"):
+                series_initial_summary = True
+
+                try:
+                    payload = raw_subtitle.split(":", 1)[1]
+                    initial_by_season = {}
+
+                    for season_part in payload.split(";"):
+                        if not season_part.strip():
+                            continue
+
+                        season_raw, episodes_raw = season_part.split("=", 1)
+                        season_num = int(season_raw)
+
+                        episode_nums = sorted({
+                            int(x)
+                            for x in episodes_raw.split(",")
+                            if x.strip()
+                        })
+
+                        if season_num > 0 and episode_nums:
+                            initial_by_season[season_num] = episode_nums
+
+                    detail_parts = []
+
+                    for season_num in sorted(initial_by_season):
+                        episode_nums = initial_by_season[season_num]
+
+                        if len(episode_nums) == 1:
+                            episode_text = (
+                                f'{L("Épisode", "Episode")} '
+                                f'{episode_nums[0]}'
+                            )
+                        elif episode_nums == list(
+                            range(episode_nums[0], episode_nums[-1] + 1)
+                        ):
+                            episode_text = (
+                                f'{L("Épisodes", "Episodes")} '
+                                f'{episode_nums[0]} '
+                                f'{L("à", "to")} '
+                                f'{episode_nums[-1]}'
+                            )
+                        else:
+                            episode_text = (
+                                f'{L("Épisodes", "Episodes")} '
+                                + ", ".join(str(x) for x in episode_nums)
+                            )
+
+                        detail_parts.append(
+                            f'{L("Saison", "Season")} '
+                            f'{season_num} · {episode_text}'
+                        )
+
+                    if detail_parts:
+                        raw_subtitle = " / ".join(detail_parts)
+
+                except (ValueError, TypeError):
+                    pass
+
+            elif kind == "series" and raw_subtitle.startswith("__series_initial__:"):
                 series_initial_summary = True
                 try:
                     _, season_csv, episode_total_raw = raw_subtitle.split(":", 2)
@@ -4471,7 +4974,7 @@ def render_page(days):
             )
 
             badge = ""
-            if kind in ("movie", "series", "vod_category", "series_category"):
+            if kind in ("vod_category", "series_category"):
                 badge = f'<span class="event-badge add">{L("Ajout", "Added")}</span>'
             elif "renamed" in kind:
                 badge = f'<span class="event-badge rename">{L("Renommé", "Renamed")}</span>'
@@ -4485,9 +4988,15 @@ def render_page(days):
             if cat and "category" not in kind:
                 meta_bits.append(f'<span class="event-category">{cat}</span>')
 
+            poster_url = safe_text(e["poster_url"]).strip()
+            poster_html = (
+                media_poster(poster_url, kind, e["item_id"], e["title"]) if kind in ("movie", "series")
+                else f'<div class="event-icon">{emoji}</div>'
+            )
+
             card = (
-                f'<article class="event-card" data-filter="{filter_kind}" data-event-count="1" data-search="{searchable}">'
-                f'<div class="event-icon">{emoji}</div>'
+                f'<article class="event-card{" xwn-media-card" if kind in ("movie", "series") else ""}" data-filter="{filter_kind}" data-event-count="1" data-search="{searchable}" data-poster="{html.escape(poster_url, quote=True)}">'
+                f'{poster_html}'
                 f'<div class="event-main">'
                 f'<div class="event-title-row"><div class="event-title">{title}</div>{badge}</div>'
                 f'{"<div class=\"event-subtitle\">"+subtitle+"</div>" if subtitle and not series_initial_summary else ""}'
@@ -4500,18 +5009,63 @@ def render_page(days):
                 "html": card,
                 "count": 1,
                 "filter": filter_kind,
+                "category": raw_cat if kind in ("movie", "series") else "",
             })
 
         return rendered
 
+    def render_content_categories(content_items, content_kind):
+        """Rubriques repliees, fondees sur les categories du fournisseur."""
+        labels = {
+            "film": (L("film", "movie"), L("films", "movies")),
+            "serie": (L("série", "series"), L("séries", "series")),
+            "episode": (L("épisode", "episode"), L("épisodes", "episodes")),
+        }
+        if content_kind not in labels:
+            return ""
+        grouped = {}
+        for item in content_items:
+            raw_name = safe_text(item.get("category")).strip()
+            key = normalize_category_name(raw_name)
+            if key not in grouped:
+                label = re.sub(
+                    r'^\s*(?:[|\[({<]\s*[A-Z]{2,3}\s*[|\])}>]|[A-Z]{2,3}\s*[-:|/•·])\s*',
+                    '', raw_name, flags=re.IGNORECASE
+                ).strip() or L("Sans catégorie", "Uncategorized")
+                grouped[key] = {"label": label, "items": [], "count": 0}
+            grouped[key]["items"].append(item["html"])
+            grouped[key]["count"] += int(item["count"])
+
+        parts = []
+        singular, plural = labels[content_kind]
+        for group in sorted(grouped.values(), key=lambda g: g["label"].casefold()):
+            count_value = group["count"]
+            word = singular if count_value == 1 else plural
+            parts.append(
+                f'<details class="xwn-media-category" data-content-kind="{content_kind}">'
+                '<summary class="xwn-media-category-heading">'
+                f'<h3>{html.escape(group["label"])}</h3>'
+                f'<span class="xwn-media-category-count">{count_value} {word}</span>'
+                '</summary>'
+                f'<div class="xwn-media-grid">{"".join(group["items"])}</div>'
+                '</details>'
+            )
+        return "".join(parts)
+
     def cards(kinds):
-        """Vue Aujourd'hui : liste directe à l'intérieur de chaque rubrique."""
+        """Vue Aujourd'hui : contenu par categorie, changements en liste."""
         if isinstance(kinds, str):
             kinds = (kinds,)
         rows = [e for e in events if e["kind"] in kinds]
         if not rows:
             return f'<div class="empty-state">{L("Aucun changement sur cette période.", "No changes during this period.")}</div>'
-        return "".join(item["html"] for item in render_items(rows))
+        rendered = render_items(rows)
+        category_kind = {
+            ("movie",): "film", ("series",): "serie", ("episode",): "episode"
+        }.get(kinds)
+        if category_kind:
+            return render_content_categories(rendered, category_kind)
+        return "".join(item["html"] for item in rendered)
 
     def day_breakdown(counts):
         labels = (
@@ -4534,46 +5088,102 @@ def render_page(days):
         return " · ".join(parts)
 
     def history_by_day():
-        """Vues 7/30 jours : au maximum une ligne par journée ayant des changements."""
-        if not events:
-            return f'<div class="empty-state history-empty">{L("Aucun changement sur cette période.", "No changes during this period.")}</div>'
-
-        groups = []
-        indexes = {}
+        """G2.2 : un choix de date, puis les nouveautés de cette seule journée."""
+        groups = {}
         for item in render_items(events):
-            day_key, day_label = day_info(item["dt"])
-            if day_key not in indexes:
-                indexes[day_key] = len(groups)
-                groups.append({
-                    "key": day_key,
-                    "label": day_label,
-                    "items": [],
-                    "count": 0,
-                    "counts": {},
-                })
-            group = groups[indexes[day_key]]
-            group["items"].append(item["html"])
+            day_key, _ = day_info(item["dt"])
+            group = groups.setdefault(day_key, {
+                "items": [], "content": {"film": [], "serie": [], "episode": []},
+                "count": 0, "counts": {}
+            })
+            if item["filter"] in group["content"]:
+                group["content"][item["filter"]].append(item)
+            else:
+                group["items"].append(item["html"])
             group["count"] += int(item["count"])
-            group["counts"][item["filter"]] = group["counts"].get(item["filter"], 0) + int(item["count"])
+            key = item["filter"]
+            group["counts"][key] = group["counts"].get(key, 0) + int(item["count"])
 
-        out = []
-        for group in groups:
+        weekday_names = (
+            ("lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim.")
+            if lang == "fr" else
+            ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        )
+        month_names = (
+            ("janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.",
+             "août", "sept.", "oct.", "nov.", "déc.")
+            if lang == "fr" else
+            ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+             "Sep", "Oct", "Nov", "Dec")
+        )
+        tiles = []
+        panels = []
+        empty_label = L(
+            "Aucune nouveauté pour cette journée et cette sélection.",
+            "No new items for this date and selection."
+        )
+        for offset in range(days):
+            day_dt = start_today - timedelta(days=offset)
+            day_key, day_label = day_info(day_dt)
+            group = groups.get(day_key, {
+                "items": [], "content": {"film": [], "serie": [], "episode": []},
+                "count": 0, "counts": {}
+            })
             total = int(group["count"])
             total_word = L("changement", "change") if total == 1 else L("changements", "changes")
             breakdown = day_breakdown(group["counts"])
-            out.append(
-                f'<details class="day-group history-day" data-day="{html.escape(group["key"], quote=True)}">'
-                f'<summary>'
-                f'<span class="day-label">{html.escape(group["label"])}</span>'
-                f'<span class="day-summary">'
+            tile_weekday = (L("Auj.", "Today") if offset == 0 else
+                            L("Hier", "Yesterday") if offset == 1 else
+                            weekday_names[day_dt.weekday()])
+            tile_month = month_names[day_dt.month - 1]
+            tile_label = html.escape(f"{day_label} {day_dt.year}", quote=True)
+            tiles.append(
+                f'<button type="button" class="xwn-day-tile" data-day="{day_key}" '
+                f'aria-label="{tile_label}" aria-pressed="false" title="{tile_label}">'
+                '<span class="xwn-day-icon" aria-hidden="true">▦</span>'
+                f'<span class="xwn-day-weekday">{html.escape(tile_weekday)}</span>'
+                f'<span class="xwn-day-date"><strong>{day_dt.day}</strong> {html.escape(tile_month)}</span>'
+                f'<span class="xwn-day-tile-count">{total}</span>'
+                '</button>'
+            )
+            panels.append(
+                f'<details class="day-group history-day" data-day="{day_key}">'
+                '<summary>'
+                f'<span class="day-label">{html.escape(day_label)}</span>'
+                '<span class="day-summary">'
                 f'<span class="day-count">{total} {total_word}</span>'
                 f'<span class="day-breakdown">{breakdown}</span>'
-                f'</span>'
-                f'</summary>'
-                f'<div class="day-body">{"".join(group["items"])}</div>'
-                f'</details>'
+                '</span></summary>'
+                '<div class="day-body">'
+                '<div class="xwn-day-content-heading">'
+                f'<h3>{html.escape(day_label)}</h3>'
+                f'<span class="xwn-day-content-count">{total} {total_word}</span>'
+                '</div>'
+                + "".join(render_content_categories(group["content"][kind], kind)
+                          for kind in ("film", "serie", "episode")) + "".join(group["items"]) +
+                f'<p class="xwn-day-empty" hidden>{html.escape(empty_label)}</p>'
+                '</div></details>'
             )
-        return "".join(out)
+
+        picker = (
+            f'<div class="xwn-day-picker" data-period="{days}">'
+            '<div class="xwn-day-picker-heading">'
+            f'<span>{L("Choisir une journée", "Choose a date")}</span>'
+            f'<span class="xwn-day-period-note">{days} {L("jours", "days")}</span>'
+            '</div>'
+            '<div class="xwn-day-picker-controls">'
+            f'<button type="button" class="xwn-day-scroll" data-direction="-1" aria-label="{L("Jours précédents", "Previous dates")}">‹</button>'
+            '<div class="xwn-day-rail" role="group" '
+            f'aria-label="{L("Choix du jour", "Day selection")}">'
+            + "".join(tiles) +
+            '</div>'
+            f'<button type="button" class="xwn-day-scroll" data-direction="1" aria-label="{L("Jours suivants", "Next dates")}">›</button>'
+            '</div></div>'
+        )
+        # En mode recherche, cette ligne affiche les résultats sur TOUTE
+        # la période ; la réglette des jours revient dès que le champ est vidé.
+        search_summary = '<div class="xwn-period-search-summary" hidden role="status" aria-live="polite"></div>'
+        return picker + search_summary + "".join(panels)
 
     def section(section_id, title, emoji, kinds, section_count, open_when_nonempty=False):
         # Ne pas afficher les sections sans changement.
@@ -4633,7 +5243,7 @@ def render_page(days):
     interval = safe_text(scan_status.get("interval_minutes", scan_settings.get("interval_minutes", 15)))
     duration = safe_text(meta.get("last_sync_duration_seconds", "—"))
     tabs = "".join(
-        f'<a class="period-tab {"active" if days==d else ""}" href="/?days={d}">'
+        f'<a class="period-tab {"active" if days==d else ""}" href="/?days={d}&amp;view=news">'
         f'{L("Aujourd’hui", "Today") if d==1 else str(d)+" "+L("jours", "days")}</a>'
         for d in (1, 7, 30)
     )
@@ -4665,21 +5275,22 @@ def render_page(days):
 <script>
 (() => {{
     try {{
-        const savedTheme = localStorage.getItem("xtream-theme");
+        const savedTheme = "dark";
         if (savedTheme === "light" || savedTheme === "dark") {{
             document.documentElement.setAttribute("data-theme", savedTheme);
         }}
     }} catch (_) {{}}
 }})();
 </script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap">
 <style>
 :root {{
     color-scheme: dark;
 
-    --bg: #080b11;
-    --bg-glow: rgba(139,108,255,.09);
-    --panel: #101620;
-    --panel-2: #151d29;
+    --bg: #263f59;
+    --bg-glow: rgba(190,211,231,.14);
+    --panel: #304d68;
+    --panel-2: #385875;
 
     --line: #263244;
     --line-strong: #35455d;
@@ -4705,8 +5316,8 @@ def render_page(days):
     --muted-3: #8295b0;
     --label: #9cafc7;
 
-    --accent: #8b6cff;
-    --accent-soft: rgba(139,108,255,.14);
+    --accent: #c4d2df;
+    --accent-soft: rgba(196,210,223,.18);
 
     --good: #38c793;
     --good-soft: rgba(56,199,147,.13);
@@ -4731,10 +5342,10 @@ def render_page(days):
     --danger-panel: #351a20;
     --danger-text: #ffc3ca;
 
-    --hero-bg: linear-gradient(180deg, #172233 0%, #0f1723 100%);
-    --toolbar-bg: linear-gradient(180deg, #141e2c 0%, #0e151f 100%);
-    --card-bg: linear-gradient(180deg, #1b2738 0%, #111a27 100%);
-    --section-bg: linear-gradient(180deg, #182334 0%, #101824 100%);
+    --hero-bg: linear-gradient(180deg, #42627e 0%, #304e69 100%);
+    --toolbar-bg: linear-gradient(180deg, #3c5a75 0%, #29445f 100%);
+    --card-bg: linear-gradient(180deg, #3b5a76 0%, #2c4862 100%);
+    --section-bg: linear-gradient(180deg, #385672 0%, #29435d 100%);
 
     --glass-bg: rgba(255,255,255,.025);
     --day-bg: rgba(255,255,255,.018);
@@ -5304,7 +5915,7 @@ h1 {{
 .system {{
     margin-top: 17px;
     display: grid;
-    grid-template-columns: 1.2fr .8fr;
+    grid-template-columns: 1fr 1fr;
     gap: 10px;
 }}
 .system-value {{
@@ -5648,30 +6259,2081 @@ code {{
     --email-events-text: #44536a;
 }}
 
+
+/* G1.1b — Structure à navigation latérale */
+.wrap {{
+    width: calc(100% - 28px);
+    max-width: 1920px;
+    padding: 14px 0 24px;
+}}
+.xwn-layout {{
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    align-items: stretch;
+}}
+.xwn-sidebar {{
+    position: sticky;
+    top: 14px;
+    align-self: start;
+    height: calc(100vh - 28px);
+    display: flex;
+    flex-direction: column;
+    padding: 28px 15px 20px;
+    background: linear-gradient(145deg, #365b79, #243e57);
+    border: 1px solid #7994aa;
+    border-right: 5px ridge #bfceda;
+    border-radius: 18px 0 0 18px;
+    box-shadow: inset 0 1px rgba(255,255,255,.25),
+                0 10px 24px rgba(0,0,0,.15);
+}}
+.xwn-brand {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 3px 23px;
+    border-bottom: 1px solid #7894ab;
+}}
+.xwn-brand-logo {{
+    width: 43px;
+    height: 43px;
+    object-fit: contain;
+}}
+.xwn-brand strong {{
+    display: block;
+    font-size: 15px;
+    line-height: 1.3;
+    color: #f5f8fc;
+}}
+.xwn-brand small {{
+    display: block;
+    margin-top: 5px;
+    color: #c8d8e6;
+    font-size: 11px;
+}}
+.xwn-side-nav {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 24px;
+}}
+.xwn-side-link {{
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    color: #ecf3f9;
+    text-align: left;
+    text-decoration: none;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}}
+.xwn-side-link span {{
+    display: inline-block;
+    width: 23px;
+    font-size: 21px;
+    text-align: center;
+}}
+.xwn-side-link:hover,
+.xwn-side-link.active {{
+    background: linear-gradient(180deg, #708fa9, #4c6b86);
+    border-color: #a7bdce;
+    box-shadow: inset 0 1px rgba(255,255,255,.3);
+}}
+.xwn-side-bottom {{
+    margin-top: auto;
+}}
+.xwn-metal-button {{
+    width: 100%;
+    padding: 12px 8px;
+    border: 1px solid #e8f0f6;
+    border-radius: 10px;
+    background: linear-gradient(180deg,
+        #f4f7fa 0%, #d7e1e9 42%,
+        #a7b9c9 55%, #879eaf 100%);
+    color: #243a4d;
+    font-weight: 750;
+    cursor: pointer;
+    box-shadow: inset 0 2px 2px rgba(255,255,255,.8),
+                0 4px 11px rgba(0,0,0,.24);
+}}
+.xwn-metal-button:hover {{
+    filter: brightness(1.09);
+}}
+.xwn-main {{
+    position: relative;
+    min-width: 0;
+    min-height: calc(100vh - 28px);
+    padding: 37px 29px;
+    background: linear-gradient(145deg,
+        #365a78, #2d4d69 60%, #25415c);
+    border: 5px ridge #b9cad8;
+    border-left: 0;
+    border-radius: 0 20px 20px 0;
+    box-shadow: inset 0 2px rgba(255,255,255,.23),
+                0 12px 28px rgba(0,0,0,.23);
+}}
+.xwn-screw {{
+    position: absolute;
+    z-index: 15;
+    width: 23px;
+    height: 23px;
+    border: 2px solid #667d90;
+    border-radius: 50%;
+    background: radial-gradient(circle at 30% 23%,
+        #ffffff, #dae4ed 38%, #91a5b6 72%, #526b80);
+    box-shadow: 0 2px 4px rgba(0,0,0,.55),
+                inset 0 1px 2px rgba(255,255,255,.8);
+    pointer-events: none;
+}}
+.xwn-screw::before,
+.xwn-screw::after {{
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    background: #455e72;
+    box-shadow: 0 1px rgba(255,255,255,.5);
+    transform: translate(-50%, -50%);
+}}
+.xwn-screw::before {{
+    width: 12px;
+    height: 3px;
+}}
+.xwn-screw::after {{
+    width: 3px;
+    height: 12px;
+}}
+.xwn-tl {{ top: 8px; left: 9px; }}
+.xwn-tr {{ top: 8px; right: 9px; }}
+.xwn-bl {{ bottom: 8px; left: 9px; }}
+.xwn-br {{ bottom: 8px; right: 9px; }}
+
+html[data-theme="light"] .xwn-main {{
+    background: linear-gradient(145deg, #e1eaf2, #cbdbe8);
+}}
+@media (max-width: 1100px) {{
+    .xwn-layout {{
+        grid-template-columns: 205px minmax(0, 1fr);
+    }}
+    .xwn-main {{
+        padding: 32px 16px;
+    }}
+}}
+@media (max-width: 700px) {{
+    .xwn-layout {{ display: block; }}
+    .xwn-sidebar {{
+        position: static;
+        height: auto;
+        border-right: 1px solid #7994aa;
+        border-bottom: 5px ridge #bfceda;
+        border-radius: 16px 16px 0 0;
+    }}
+    .xwn-side-bottom {{ margin-top: 20px; }}
+    .xwn-main {{
+        min-height: 0;
+        border-left: 5px ridge #b9cad8;
+        border-radius: 0 0 16px 16px;
+        padding: 33px 12px;
+    }}
+}}
+
+
+/* G1.1c — Cadre metallique commun */
+
+.xwn-layout {{
+    position: relative;
+    min-height: calc(100vh - 28px);
+    border: 5px ridge #c1d0dc;
+    border-radius: 21px;
+    background: #294762;
+    box-shadow:
+        inset 0 2px 2px rgba(255,255,255,.25),
+        0 12px 30px rgba(0,0,0,.26);
+}}
+
+/* Une seule bordure exterieure */
+.xwn-sidebar {{
+    top: 0;
+    height: calc(100vh - 38px);
+    border: 0;
+    border-radius: 16px 0 0 16px;
+    box-shadow: none;
+    padding-top: 37px;
+}}
+
+.xwn-main {{
+    border: 0;
+    border-radius: 0 16px 16px 0;
+    min-height: calc(100vh - 38px);
+    box-shadow: none;
+}}
+
+/* Separateur flottant, a 20px des extremites */
+.xwn-layout::before {{
+    content: "";
+    position: absolute;
+    z-index: 3;
+    top: 20px;
+    bottom: 20px;
+    left: 248px;
+    width: 6px;
+    transform: translateX(-50%);
+    border-radius: 6px;
+    background: linear-gradient(
+        90deg,
+        #526c81 0%,
+        #a6b8c8 19%,
+        #f2f6fa 42%,
+        #a1b5c5 67%,
+        #516d84 100%
+    );
+    box-shadow:
+        2px 0 5px rgba(0,0,0,.28),
+        -1px 0 3px rgba(255,255,255,.17);
+    pointer-events: none;
+}}
+
+/* Les quatre vis appartiennent au cadre commun */
+.xwn-layout > .xwn-screw {{
+    z-index: 5;
+}}
+.xwn-layout > .xwn-tl {{
+    top: 8px;
+    left: 8px;
+}}
+.xwn-layout > .xwn-tr {{
+    top: 8px;
+    right: 8px;
+}}
+.xwn-layout > .xwn-bl {{
+    bottom: 8px;
+    left: 8px;
+}}
+.xwn-layout > .xwn-br {{
+    bottom: 8px;
+    right: 8px;
+}}
+
+/* Badge de version */
+.xwn-brand {{
+    align-items: flex-start;
+}}
+.xwn-version-badge {{
+    display: inline-block !important;
+    width: fit-content;
+    margin-top: 8px !important;
+    padding: 4px 10px;
+    border: 1px solid #e1eaf2;
+    border-radius: 999px;
+    background: linear-gradient(
+        180deg,#edf3f8,#b8cad9 55%,#899eaf
+    );
+    color: #233e55 !important;
+    font-size: 11px !important;
+    font-weight: 800;
+    box-shadow: inset 0 1px rgba(255,255,255,.85);
+}}
+
+/* Decoupe propre de l'habillage du logo */
+.xwn-brand-logo {{
+    border-radius: 13px;
+    clip-path: inset(0 round 13px);
+    background: transparent;
+    box-shadow: none;
+}}
+
+/* Titre de page a droite */
+.xwn-page-title {{
+    margin: 4px 0 6px;
+    color: var(--text);
+    font-size: clamp(26px,3vw,34px);
+    font-weight: 800;
+    letter-spacing: -.025em;
+}}
+
+/* Adaptation a la largeur de l'ecran */
+@media (max-width: 1100px) {{
+    .xwn-layout::before {{
+        left: 205px;
+    }}
+}}
+@media (max-width: 700px) {{
+    .xwn-layout {{
+        display: block;
+        min-height: 0;
+    }}
+    .xwn-layout::before {{
+        display: none;
+    }}
+    .xwn-sidebar {{
+        position: static;
+        height: auto;
+        padding-top: 32px;
+        border: 0;
+        border-radius: 16px 16px 0 0;
+    }}
+    .xwn-main {{
+        min-height: 0;
+        border: 0;
+        border-radius: 0 0 16px 16px;
+    }}
+}}
+
+
+/* G1.1d — Ajustements de finition */
+
+.xwn-layout {{
+    overflow: hidden;
+}}
+
+.xwn-sidebar {{
+    padding-bottom: 26px;
+}}
+
+.xwn-side-bottom {{
+    padding: 0 4px 6px;
+}}
+
+.xwn-metal-button {{
+    width: 100%;
+    margin: 0 auto;
+    border-radius: 12px;
+}}
+
+.xwn-main {{
+    background-clip: padding-box;
+}}
+
+/* Barre séparatrice : plus épaisse et plus courte */
+.xwn-layout::before {{
+    top: 30px;
+    bottom: 30px;
+    width: 8px;
+    border-radius: 8px;
+}}
+
+/* Ajustement responsive */
+@media (max-width: 1100px) {{
+    .xwn-layout::before {{
+        top: 26px;
+        bottom: 26px;
+        width: 8px;
+    }}
+}}
+
+@media (max-width: 700px) {{
+    .xwn-sidebar {{
+        padding-bottom: 18px;
+    }}
+    .xwn-side-bottom {{
+        padding: 0;
+    }}
+}}
+
+
+/* G1.1e - Typographie technique */
+
+/* Police principale */
+body {{
+    font-family:
+        "IBM Plex Sans",
+        "Segoe UI",
+        Arial,
+        sans-serif;
+    font-weight: 400;
+    letter-spacing: 0;
+}}
+
+/* En-tête : titre puis sous-titre */
+.hero-top > div:first-child {{
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+}}
+
+.hero-top .xwn-page-title {{
+    order: 1;
+    margin: 0 0 7px;
+    font-family: inherit;
+    font-size: clamp(29px, 2.4vw, 36px);
+    font-weight: 600;
+    line-height: 1.18;
+    letter-spacing: -.025em;
+}}
+
+.hero-top .eyebrow {{
+    order: 2;
+    margin-bottom: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: .075em;
+    text-transform: none;
+    color: var(--text-soft);
+}}
+
+.hero-top .hero-sub {{
+    order: 3;
+    font-size: 13px;
+    font-weight: 400;
+    letter-spacing: 0;
+}}
+
+/* Informations de surveillance */
+.quick-label {{
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: .035em;
+}}
+
+.quick-value {{
+    font-family: inherit;
+    font-weight: 600;
+    letter-spacing: 0;
+}}
+
+/* Identité de l'application à gauche */
+.xwn-brand strong {{
+    font-family: inherit;
+    font-weight: 600;
+    letter-spacing: -.015em;
+    font-size: 15px;
+}}
+
+/* Navigation latérale */
+.xwn-side-link {{
+    font-family: inherit;
+    font-weight: 500;
+    letter-spacing: 0;
+}}
+
+/* Boutons et contrôles */
+button, input, select {{
+    font-family: inherit;
+}}
+
+/* Conservation de la hiérarchie sur petit écran */
+@media (max-width: 700px) {{
+    .hero-top .xwn-page-title {{
+        font-size: 28px;
+    }}
+}}
+
+
+/* G1.1f - Raccords du cadre */
+
+/* Cadre exterieur continu */
+.xwn-layout {{
+    border: 4px solid #c5d3df;
+    border-radius: 21px;
+    overflow: hidden;
+    background: #294762;
+    box-shadow:
+        inset 0 0 0 2px #6c8499,
+        inset 0 2px 3px rgba(255,255,255,.25),
+        0 12px 30px rgba(0,0,0,.26);
+}}
+
+/* Supprimer les arrondis des colonnes interieures */
+.xwn-sidebar {{
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+}}
+
+.xwn-main {{
+    border: 0;
+    border-radius: 0;
+    background-clip: border-box;
+    box-shadow: none;
+}}
+
+/* Ecarter davantage le bouton de la vis inferieure */
+.xwn-side-bottom {{
+    margin-bottom: 32px;
+}}
+
+/* Conserver les vis au-dessus des fonds */
+.xwn-layout > .xwn-screw {{
+    z-index: 20;
+}}
+
+/* Adaptation sur telephone */
+@media (max-width: 700px) {{
+    .xwn-sidebar,
+    .xwn-main {{
+        border: 0;
+        border-radius: 0;
+    }}
+
+    .xwn-side-bottom {{
+        margin-bottom: 0;
+    }}
+}}
+
+
+/* G1.2a - Vue generale */
+
+/* L'en-tete devient une zone ouverte */
+.xwn-main .hero {{
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    padding: 7px 5px 0;
+}}
+
+/* Espacement entre le titre et la vue generale */
+.xwn-main .hero-top {{
+    margin-bottom: 25px;
+}}
+
+.xwn-overview-heading {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0;
+    padding: 11px 18px;
+    background: linear-gradient(
+        180deg,#52718b,#3e607b
+    );
+    border: 1px solid #7998af;
+    border-bottom: 0;
+    border-radius: 15px 15px 0 0;
+}}
+
+.xwn-overview-heading h2 {{
+    margin: 0;
+    color: #f0f5fa;
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: -.015em;
+}}
+
+/* Un bandeau commun pour toutes les informations */
+.xwn-main .quick-status {{
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    margin: 0 0 19px;
+    padding: 18px 10px;
+    background: linear-gradient(
+        180deg,#365a77,#2b4863
+    );
+    border: 1px solid #7998af;
+    border-radius: 0 0 15px 15px;
+    box-shadow:
+        inset 0 1px rgba(255,255,255,.12),
+        0 7px 15px rgba(0,0,0,.12);
+}}
+
+/* Informations : plus de cartes individuelles */
+.xwn-main .quick-status .quick {{
+    min-width: 0;
+    padding: 5px 16px;
+    margin: 0;
+    background: transparent;
+    background-image: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+}}
+
+/* Simple trait entre les informations */
+.xwn-main .quick-status .quick:not(:last-child) {{
+    border-right: 1px solid rgba(201,218,231,.34);
+}}
+
+.xwn-main .quick-label {{
+    color: #c4d6e5;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: .025em;
+}}
+
+.xwn-main .quick-value {{
+    margin-top: 5px;
+    color: #f7fafc;
+    font-size: 17px;
+    font-weight: 600;
+    line-height: 1.3;
+}}
+
+/* Adaptation aux ecrans moins larges */
+@media (max-width: 1150px) {{
+    .xwn-main .quick-status {{
+        grid-template-columns: repeat(2, minmax(0,1fr));
+        row-gap: 12px;
+    }}
+    .xwn-main .quick-status .quick:nth-child(2) {{
+        border-right: 0;
+    }}
+}}
+@media (max-width: 700px) {{
+    .xwn-main .quick-status {{
+        grid-template-columns: 1fr;
+    }}
+    .xwn-main .quick-status .quick {{
+        border-right: 0 !important;
+        padding: 9px 12px;
+    }}
+    .xwn-main .quick-status .quick:not(:last-child) {{
+        border-bottom: 1px solid rgba(201,218,231,.22);
+    }}
+}}
+
+
+/* G1.2b - Compteurs interactifs */
+
+.xwn-stats-heading {{
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    margin: 22px 2px 12px;
+}}
+
+.xwn-stats-heading h2 {{
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    color: #f0f5fa;
+}}
+
+.xwn-stats-heading span {{
+    color: #c3d5e5;
+    font-size: 12px;
+}}
+
+.xwn-interactive-stats .xwn-stat-button {{
+    appearance: none;
+    font-family: inherit;
+    text-align: left;
+    color: var(--text);
+    cursor: pointer;
+    transition:
+        transform .18s ease,
+        border-color .18s ease,
+        box-shadow .18s ease,
+        background .18s ease;
+}}
+
+.xwn-interactive-stats .xwn-stat-button:hover {{
+    transform: translateY(-2px);
+    border-color: #c3d4e2;
+    box-shadow:
+        0 8px 18px rgba(0,0,0,.24),
+        inset 0 1px rgba(255,255,255,.24);
+}}
+
+.xwn-interactive-stats .xwn-stat-button.is-selected {{
+    border: 2px solid #d5e1eb;
+    background: linear-gradient(
+        180deg,#527491,#365774
+    );
+    box-shadow:
+        inset 0 2px rgba(255,255,255,.28),
+        0 6px 16px rgba(0,0,0,.24);
+}}
+
+.xwn-interactive-stats .xwn-stat-button:focus-visible {{
+    outline: 3px solid #e8f1f8;
+    outline-offset: 3px;
+}}
+
+.xwn-interactive-stats .xwn-stat-button strong {{
+    color: #f8fafc;
+}}
+
+/* Retrouver l'effet flottant de Vue générale */
+.xwn-overview-heading {{
+    box-shadow:
+        inset 0 1px rgba(255,255,255,.24);
+}}
+
+.xwn-main .quick-status {{
+    box-shadow:
+        inset 0 1px rgba(255,255,255,.12),
+        0 10px 24px rgba(0,0,0,.27);
+}}
+
+
+/* G1.2c - Apercu des derniers ajouts */
+
+.xwn-home-content {{
+    display: grid;
+    grid-template-columns: minmax(0, 1.8fr) minmax(260px, 1fr);
+    gap: 18px;
+    align-items: start;
+    margin-top: 20px;
+}}
+
+.xwn-recent-panel,
+.xwn-catalog-panel {{
+    min-width: 0;
+    border: 1px solid #819bb0;
+    border-radius: 16px;
+    background: linear-gradient(180deg, #3e607d, #2b4965);
+    box-shadow:
+        inset 0 1px rgba(255,255,255,.22),
+        0 11px 25px rgba(0,0,0,.24);
+    overflow: hidden;
+}}
+
+.xwn-content-heading {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 14px 17px;
+    border-bottom: 1px solid rgba(208,225,239,.28);
+    background: rgba(255,255,255,.035);
+}}
+
+.xwn-content-heading h2 {{
+    margin: 0;
+    color: #f3f7fb;
+    font-size: 19px;
+    font-weight: 600;
+}}
+
+.xwn-view-all {{
+    border: 1px solid #e6eef5;
+    border-radius: 9px;
+    padding: 9px 13px;
+    background: linear-gradient(
+        180deg,#f3f7fa,#c7d6e2 55%,#94a9bb
+    );
+    color: #243d52;
+    font-weight: 650;
+    cursor: pointer;
+    box-shadow: inset 0 1px rgba(255,255,255,.9),
+                0 3px 8px rgba(0,0,0,.18);
+}}
+
+.xwn-view-all:hover {{
+    filter: brightness(1.09);
+}}
+
+.xwn-view-all:focus-visible {{
+    outline: 3px solid #f1f7fc;
+    outline-offset: 3px;
+}}
+
+.xwn-recent-list {{
+    padding: 4px 16px 9px;
+}}
+
+.xwn-recent-row {{
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 11px 0;
+    min-width: 0;
+}}
+
+.xwn-recent-row + .xwn-recent-row {{
+    border-top: 1px solid rgba(209,224,237,.2);
+}}
+
+.xwn-poster-placeholder {{
+    flex: 0 0 45px;
+    width: 45px;
+    height: 62px;
+    border: 1px solid #91a9be;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(145deg,#6888a5,#3d5d7b);
+    color: #dce8f2;
+    font-size: 22px;
+}}
+
+.xwn-recent-details {{
+    flex: 1;
+    min-width: 0;
+}}
+
+.xwn-recent-name {{
+    color: #f6f9fc;
+    font-size: 15px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}}
+
+.xwn-recent-meta {{
+    margin-top: 5px;
+    color: #c1d5e5;
+    font-size: 12px;
+    line-height: 1.5;
+}}
+
+.xwn-recent-empty {{
+    padding: 18px;
+    color: #c7d8e6;
+    font-size: 13px;
+}}
+
+.xwn-catalog-panel .system-card {{
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 17px 19px;
+    font-size: 14px;
+    line-height: 2;
+}}
+
+.xwn-catalog-panel .system-card > b:first-child {{
+    display: none;
+}}
+
+/* La carte restante conserve les informations système. */
+.xwn-main > .system {{
+    grid-template-columns: 1fr;
+    margin-top: 16px;
+}}
+
+/* La liste complète est consultable sur demande. */
+.xwn-full-events {{
+    margin-top: 18px;
+}}
+
+.xwn-full-events > summary {{
+    list-style: none;
+    width: fit-content;
+    padding: 10px 15px;
+    border: 1px solid #91a8ba;
+    border-radius: 10px;
+    background: linear-gradient(180deg,#4b6c88,#304f69);
+    color: #f0f5fa;
+    cursor: pointer;
+    font-weight: 600;
+}}
+
+.xwn-full-events > summary::-webkit-details-marker {{
+    display: none;
+}}
+
+.xwn-full-events > summary:focus-visible {{
+    outline: 3px solid #e5eef7;
+    outline-offset: 3px;
+}}
+
+.xwn-full-events #events {{
+    padding-top: 15px;
+}}
+
+@media (max-width: 1050px) {{
+    .xwn-home-content {{
+        grid-template-columns: 1fr;
+    }}
+}}
+
+@media (max-width: 700px) {{
+    .xwn-content-heading {{
+        align-items: flex-start;
+    }}
+    .xwn-recent-list {{
+        padding: 4px 12px;
+    }}
+    .xwn-recent-row {{
+        gap: 10px;
+    }}
+}}
+
+
+/* G1.3a - Navigation des vues */
+
+body[data-xwn-view="dashboard"] .xwn-main .toolbar,
+body[data-xwn-view="dashboard"] .xwn-full-events {{
+    display: none;
+}}
+
+body[data-xwn-view="news"] .xwn-overview-heading,
+body[data-xwn-view="news"] .quick-status,
+body[data-xwn-view="news"] .xwn-stats-heading,
+body[data-xwn-view="news"] .xwn-interactive-stats,
+body[data-xwn-view="news"] .xwn-home-content,
+body[data-xwn-view="news"] .xwn-main > .system {{
+    display: none;
+}}
+
+body[data-xwn-view="news"] .xwn-full-events {{
+    display: block;
+}}
+
+body[data-xwn-view="news"] .xwn-full-events > summary {{
+    display: none;
+}}
+
+body[data-xwn-view="news"] .xwn-full-events #events {{
+    padding-top: 0;
+}}
+
+
+/* G1.3c - Catalogue et etat regroupes */
+
+/* L'ancien emplacement disparaît après déplacement réussi. */
+.xwn-main > .system.xwn-system-relocated {{
+    display: none;
+}}
+
+/* Deux sections dans un même panneau métallique. */
+.xwn-catalog-panel .system-card:nth-child(2) {{
+    margin: 0;
+    padding: 18px 19px 21px;
+    border-top: 1px solid rgba(216,231,242,.38);
+    background: linear-gradient(
+        180deg,
+        rgba(255,255,255,.07),
+        rgba(255,255,255,.015)
+    );
+}}
+
+/* Le sous-titre Etat de l'application redevient visible. */
+.xwn-catalog-panel .system-card:nth-child(2) > b:first-child {{
+    display: block;
+    margin-bottom: 10px;
+    color: #f2f7fb;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.45;
+}}
+
+.xwn-catalog-panel .system-card:nth-child(2) .system-value {{
+    font-weight: 600;
+}}
+
+
+/* G1.3d.1 - Lisibilite et statuts */
+
+/* Texte des changements : contraste renforce */
+.xwn-main .hero-sub {{
+    color: #dce8f2;
+    opacity: 1;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: .01em;
+}}
+
+/* API et sauvegardes : informations, pas boutons */
+.xwn-main .hero-actions .status-pill {{
+    background: transparent !important;
+    background-image: none !important;
+    border: 0 !important;
+    border-radius: 0;
+    box-shadow: none !important;
+    padding: 5px 3px;
+    color: #e6f0f7;
+    font-weight: 600;
+    opacity: 1;
+    cursor: default;
+}}
+
+/* Conserver les couleurs d'alerte */
+.xwn-main .hero-actions .status-pill.error {{
+    color: #ffd1d1;
+}}
+
+/* Petits voyants conserves */
+.xwn-main .hero-actions .status-pill .status-dot {{
+    flex-shrink: 0;
+}}
+
+/* Eviter tout reflet de faux bouton */
+.xwn-main .hero-actions .status-pill::before,
+.xwn-main .hero-actions .status-pill::after {{
+    display: none !important;
+}}
+
+/* Distinction nette entre informations et commandes */
+.xwn-main .hero-actions {{
+    gap: 12px;
+}}
+
+/* Le choix de langue et le theme restent des commandes */
+.xwn-main .hero-actions .language-switch,
+.xwn-main .hero-actions .theme-switch {{
+    cursor: pointer;
+}}
+
+
+/* G1.3d.2 - Contraste et hauteur */
+
+/* Blanc franc pour les informations essentielles */
+.xwn-main .hero-sub,
+.xwn-main .quick-value,
+.xwn-main .xwn-stats-heading h2,
+.xwn-main .xwn-content-heading h2,
+.xwn-main .xwn-recent-name,
+.xwn-main .xwn-interactive-stats .stat strong {{
+    color: #ffffff !important;
+    opacity: 1;
+}}
+
+/* Libelles des compteurs : contraste renforce */
+.xwn-main .xwn-interactive-stats .stat span {{
+    color: #f0f6fc !important;
+    opacity: 1 !important;
+    font-weight: 600;
+    letter-spacing: .015em;
+}}
+
+/* Informations secondaires lisibles */
+.xwn-main .quick-label,
+.xwn-main .xwn-stats-heading > span,
+.xwn-main .xwn-recent-meta,
+.xwn-main .xwn-catalog-panel .system-card {{
+    color: #e6f0fa;
+    opacity: 1;
+}}
+
+.xwn-main .xwn-catalog-panel .system-card
+.system-value {{
+    color: #ffffff;
+}}
+
+/* Compactage modere des cinq derniers ajouts */
+.xwn-main .xwn-home-content {{
+    margin-top: 15px;
+}}
+
+.xwn-main .xwn-recent-panel .xwn-content-heading {{
+    padding-top: 10px;
+    padding-bottom: 10px;
+}}
+
+.xwn-main .xwn-recent-row {{
+    padding-top: 7px;
+    padding-bottom: 7px;
+    gap: 11px;
+}}
+
+.xwn-main .xwn-poster-placeholder {{
+    flex-basis: 38px;
+    width: 38px;
+    height: 49px;
+}}
+
+/* Defilement interne uniquement si l'ecran est court */
+body[data-xwn-view="dashboard"]
+.xwn-recent-list {{
+    max-height: clamp(
+        210px,
+        calc(100dvh - 465px),
+        390px
+    );
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #9db5c8 transparent;
+}}
+
+/* Eviter de modifier la vue Nouveautes */
+body[data-xwn-view="news"]
+.xwn-recent-list {{
+    max-height: none;
+}}
+
+
+/* G1.3d.3b - En-tete simplifie */
+
+/* Écart bien visible entre les deux indicateurs. */
+.xwn-main .hero-actions .status-pill + .status-pill {{
+    margin-left: 32px !important;
+}}
+
+/* Protection visuelle contre un éventuel bouton résiduel. */
+.xwn-main .theme-switch {{
+    display: none !important;
+}}
+
+
+/* G1.4b.3 - Affiches dans l'aperçu */
+
+.xwn-poster-placeholder {{
+    overflow: hidden;
+    padding: 0;
+}}
+
+.xwn-poster-placeholder img {{
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: inherit;
+}}
+
+
+/* G1.4c - Grille de six affiches */
+
+.xwn-recent-panel {{
+    container: xwn-posters / inline-size;
+}}
+
+body[data-xwn-view="dashboard"] .xwn-recent-list {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 22px;
+    row-gap: 0;
+    max-height: clamp(
+        240px,
+        calc(100dvh - 475px),
+        380px
+    );
+    overflow-y: auto;
+    padding: 5px 16px 9px;
+}}
+
+body[data-xwn-view="dashboard"] .xwn-recent-row {{
+    min-width: 0;
+    min-height: 112px;
+    padding: 7px 0;
+    margin: 0;
+    gap: 13px;
+    border-top: 0 !important;
+    border-bottom: 1px solid rgba(210,228,240,.20);
+    align-items: center;
+}}
+
+body[data-xwn-view="dashboard"]
+.xwn-recent-row .xwn-poster-placeholder {{
+    flex: 0 0 70px;
+    width: 70px;
+    height: 98px;
+    border-radius: 8px;
+}}
+
+body[data-xwn-view="dashboard"]
+.xwn-recent-row .xwn-recent-details {{
+    min-width: 0;
+    overflow: hidden;
+}}
+
+body[data-xwn-view="dashboard"]
+.xwn-recent-row .xwn-recent-name {{
+    color: #fff;
+    font-size: 14px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}}
+
+body[data-xwn-view="dashboard"]
+.xwn-recent-row .xwn-recent-meta {{
+    color: #e4eef7;
+    font-size: 12px;
+}}
+
+/* Ecrans et panneaux etroits */
+@container xwn-posters (max-width: 640px) {{
+    body[data-xwn-view="dashboard"] .xwn-recent-list {{
+        grid-template-columns: 1fr;
+    }}
+}}
+
+
+/* G1.4d - Hauteur adaptative du tableau de bord */
+
+/* Conserver le grand cadre dans la hauteur du navigateur. */
+body[data-xwn-view="dashboard"] .xwn-layout {{
+    height: calc(100dvh - 28px);
+    min-height: 0;
+}}
+
+/* Organiser verticalement la partie droite. */
+body[data-xwn-view="dashboard"] .xwn-main {{
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    padding-bottom: 30px;
+}}
+
+/* Le haut conserve ses dimensions naturelles. */
+body[data-xwn-view="dashboard"] .hero,
+body[data-xwn-view="dashboard"] .xwn-stats-heading,
+body[data-xwn-view="dashboard"] .xwn-interactive-stats {{
+    flex: 0 0 auto;
+}}
+
+/* Utiliser tout l'espace vertical restant. */
+body[data-xwn-view="dashboard"] .xwn-home-content {{
+    flex: 1 1 0;
+    min-height: 0;
+    margin-top: 12px;
+    margin-bottom: 0;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+}}
+
+/* Les deux panneaux descendent au même niveau. */
+body[data-xwn-view="dashboard"]
+.xwn-home-content > .xwn-recent-panel,
+body[data-xwn-view="dashboard"]
+.xwn-home-content > .xwn-catalog-panel {{
+    height: 100%;
+    min-height: 0;
+}}
+
+/* Le panneau des nouveautés peut utiliser toute sa hauteur. */
+body[data-xwn-view="dashboard"] .xwn-recent-panel {{
+    display: flex;
+    flex-direction: column;
+}}
+
+/* La liste absorbe l'espace disponible. */
+body[data-xwn-view="dashboard"] .xwn-recent-list {{
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none;
+    height: auto;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+    column-gap: 22px;
+    padding: 5px 16px 9px;
+}}
+
+/* Affiches légèrement agrandies, selon l'écran. */
+body[data-xwn-view="dashboard"]
+.xwn-recent-row .xwn-poster-placeholder {{
+    flex: 0 0 clamp(70px, 9.1dvh, 84px);
+    width: clamp(70px, 9.1dvh, 84px);
+    height: clamp(98px, 12.7dvh, 116px);
+    border-radius: 9px;
+}}
+
+/* Les rangées suivent les dimensions des affiches. */
+body[data-xwn-view="dashboard"] .xwn-recent-row {{
+    min-height: calc(clamp(98px, 12.7dvh, 116px) + 12px);
+    padding: 6px 0;
+    gap: 14px;
+}}
+
+/* Deux colonnes également sur les largeurs intermédiaires. */
+@container xwn-posters (min-width: 520px) and (max-width: 640px) {{
+    body[data-xwn-view="dashboard"] .xwn-recent-list {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }}
+}}
+
+
+/* G1.4d.1 - Six affiches sans separateurs */
+
+/* Supprimer les traits et espaces verticaux inutiles. */
+body[data-xwn-view="dashboard"]
+.xwn-recent-list {{
+    padding-top: 1px;
+    padding-bottom: 1px;
+    row-gap: 0;
+}}
+
+/* Chaque rangee prend uniquement la hauteur de l'affiche. */
+body[data-xwn-view="dashboard"]
+.xwn-recent-row {{
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    border: 0 !important;
+}}
+
+/* Annuler aussi les anciennes regles de separation. */
+body[data-xwn-view="dashboard"]
+.xwn-recent-row + .xwn-recent-row {{
+    border-top: 0 !important;
+    border-bottom: 0 !important;
+}}
+
+
+/* G1.4d.2 - Espacement des affiches */
+
+/* Répartir l'espace disponible dans le panneau. */
+body[data-xwn-view="dashboard"] .xwn-recent-list {{
+    padding-top: 10px;
+    padding-bottom: 6px;
+    row-gap: 7px;
+    align-content: start;
+    box-sizing: border-box;
+}}
+
+/* Conserver les affiches et supprimer tout espacement parasite. */
+body[data-xwn-view="dashboard"] .xwn-recent-row {{
+    padding: 0;
+    margin: 0;
+    min-height: 0;
+    border: 0 !important;
+    align-items: center;
+}}
+
+/* Aucun séparateur entre les rangées. */
+body[data-xwn-view="dashboard"]
+.xwn-recent-row + .xwn-recent-row {{
+    border: 0 !important;
+}}
+
+
+/* G1.4d.3 - Marge inferieure du cadre */
+
+/* Cadre centre : 14px en haut et en bas.
+   Ne concerne que le tableau de bord sur ordinateur. */
+@media (min-width: 1101px) and (min-height: 700px) {{
+    body[data-xwn-view="dashboard"] .wrap {{
+        padding-bottom: 14px !important;
+    }}
+}}
+
+
+
+/* G2.4 : films, séries et épisodes par catégorie, mêmes cartes compactes. */
+body[data-xwn-view="news"] .xwn-media-category {{
+    margin: 0 0 16px;
+    padding: 11px 12px 12px;
+    border: 1px solid rgba(168,195,215,.46);
+    border-radius: 12px;
+    background: rgba(32,59,82,.35);
+}}
+body[data-xwn-view="news"] .xwn-media-category[hidden] {{
+    display: none !important;
+}}
+/* Groupes repliees par defaut, ouverture au clic sur leur titre. */
+body[data-xwn-view="news"] .xwn-media-category-heading {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0;
+    padding: 2px;
+    border-bottom: 0;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+}}
+body[data-xwn-view="news"] .xwn-media-category-heading::-webkit-details-marker {{
+    display: none;
+}}
+body[data-xwn-view="news"] .xwn-media-category-heading::before {{
+    content: "";
+    display: inline-block;
+    flex: 0 0 7px;
+    width: 7px;
+    height: 7px;
+    border-right: 2px solid #d5e5f1;
+    border-bottom: 2px solid #d5e5f1;
+    transform: rotate(-45deg);
+    transition: transform .16s ease;
+}}
+body[data-xwn-view="news"] .xwn-media-category[open] > .xwn-media-category-heading {{
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid rgba(172,199,218,.32);
+}}
+body[data-xwn-view="news"] .xwn-media-category[open] > .xwn-media-category-heading::before {{
+    transform: rotate(45deg);
+}}
+body[data-xwn-view="news"] .xwn-media-category-heading:focus-visible {{
+    outline: 2px solid #d7e9f5;
+    outline-offset: 3px;
+    border-radius: 4px;
+}}
+body[data-xwn-view="news"] .xwn-media-category-heading h3 {{
+    flex: 1 1 auto;
+    text-align: left;
+    margin: 0;
+    font-size: 15px;
+    font-weight: 750;
+    color: #f3f8fc;
+    overflow-wrap: anywhere;
+}}
+body[data-xwn-view="news"] .xwn-media-category-count {{
+    flex: 0 0 auto;
+    color: #d3e2ed;
+    font-size: 12px;
+}}
+body[data-xwn-view="news"] .xwn-media-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0,1fr));
+    gap: 8px 12px;
+}}
+body[data-xwn-view="news"] .xwn-media-card {{
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+    min-width: 0;
+    border: 1px solid rgba(155,182,203,.22);
+    border-radius: 10px;
+    background: rgba(75,111,140,.18);
+}}
+body[data-xwn-view="news"] .xwn-media-card.hidden {{
+    display: none;
+}}
+body[data-xwn-view="news"] .xwn-media-poster {{
+    position: relative;
+    flex: 0 0 72px;
+    width: 72px;
+    height: 101px;
+    overflow: hidden;
+    border-radius: 7px;
+    border: 1px solid rgba(194,216,231,.55);
+    background: linear-gradient(155deg,#587996,#304d66);
+    display: grid;
+    place-items: center;
+}}
+body[data-xwn-view="news"] .xwn-media-poster-fallback {{
+    color: #d7e5ef;
+    font-size: 24px;
+    line-height: 1;
+}}
+body[data-xwn-view="news"] .xwn-media-poster img {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}}
+body[data-xwn-view="news"] .xwn-media-card .event-title {{
+    line-height: 1.32;
+}}
+body[data-xwn-view="news"] .xwn-media-card .event-meta {{
+    line-height: 1.45;
+}}
+/* En recherche, expliquer quelle piste d'épisode a provoqué le résultat. */
+body[data-xwn-view="news"] .xwn-episode-search-matches {{
+    margin-top: 6px;
+    padding-top: 5px;
+    border-top: 1px solid rgba(185,210,228,.22);
+    color: #e2eff8;
+    font-size: 11px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}}
+body[data-xwn-view="news"] .xwn-episode-search-matches[hidden],
+body[data-xwn-view="news"] .xwn-episode-search-line[hidden] {{
+    display: none !important;
+}}
+body[data-xwn-view="news"] .xwn-episode-search-caption {{
+    display: block;
+    color: #b9d1e4;
+    font-size: 10px;
+    margin-bottom: 3px;
+}}
+body[data-xwn-view="news"] .xwn-episode-search-line {{
+    display: block;
+}}
+/* La categorie figure deja comme titre du groupe. */
+body[data-xwn-view="news"] .xwn-media-card .event-category {{
+    display: none;
+}}
+@media (max-width: 1450px) {{
+    body[data-xwn-view="news"] .xwn-media-grid {{
+        grid-template-columns: repeat(3, minmax(0,1fr));
+    }}
+}}
+@media (max-width: 1100px) {{
+    body[data-xwn-view="news"] .xwn-media-grid {{
+        grid-template-columns: repeat(2, minmax(0,1fr));
+    }}
+}}
+@media (max-width: 770px) {{
+    body[data-xwn-view="news"] .xwn-media-grid {{
+        grid-template-columns: minmax(0,1fr);
+    }}
+}}
+
+/* G2.1 - Barre de sélection des Nouveautés : deux groupes sur une ligne */
+body[data-xwn-view="news"] .xwn-filter-groups {{
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    align-items: start;
+    gap: 16px;
+    width: 100%;
+}}
+body[data-xwn-view="news"] .xwn-filter-group {{
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 9px;
+}}
+body[data-xwn-view="news"] .xwn-catalog-filters {{
+    border-left: 1px solid rgba(211,227,239,.58);
+    padding-left: 17px;
+}}
+body[data-xwn-view="news"] .xwn-filter-label {{
+    color: #eef5fb;
+    font-weight: 650;
+    font-size: 13px;
+    letter-spacing: .01em;
+}}
+body[data-xwn-view="news"] .xwn-filter-buttons {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+}}
+body[data-xwn-view="news"] .xwn-filter-buttons .filter-btn {{
+    min-height: 36px;
+    padding: 8px 12px;
+    border: 1px solid #90aabe;
+    border-radius: 9px;
+    background: linear-gradient(180deg, #446681, #2d4d67);
+    color: #f0f6fb;
+    font-weight: 600;
+    box-shadow: inset 0 1px rgba(255,255,255,.15);
+}}
+body[data-xwn-view="news"] .xwn-filter-buttons .filter-btn.active {{
+    background: linear-gradient(180deg, #849fb6, #54748f);
+    border-color: #e2edf6;
+    color: #fff;
+    box-shadow: inset 0 1px rgba(255,255,255,.30),
+                0 3px 8px rgba(0,0,0,.20);
+}}
+body[data-xwn-view="news"] .xwn-filter-buttons .filter-btn:focus-visible {{
+    outline: 3px solid #ecf4fa;
+    outline-offset: 2px;
+}}
+body[data-xwn-view="news"] .toolbar-actions {{
+    display: flex;
+    flex: 0 0 auto;
+}}
+@media (max-width: 930px) {{
+    body[data-xwn-view="news"] .xwn-filter-groups {{
+        gap: 12px;
+    }}
+    body[data-xwn-view="news"] .xwn-catalog-filters {{
+        padding-left: 12px;
+    }}
+}}
+@media (max-width: 680px) {{
+    body[data-xwn-view="news"] .xwn-filter-groups {{
+        grid-template-columns: 1fr;
+    }}
+    body[data-xwn-view="news"] .xwn-catalog-filters {{
+        border-left: 0;
+        border-top: 1px solid rgba(211,227,239,.45);
+        padding: 12px 0 0;
+    }}
+}}
+
+
+
+/* G2.2 - Sélecteur de journée (7/30 jours) */
+body[data-xwn-view="news"] .xwn-day-picker {{
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    padding: 8px 0 12px;
+    border-bottom: 1px solid rgba(188,210,226,.32);
+    margin-bottom: 12px;
+    background: #304f69;
+}}
+body[data-xwn-view="news"] .xwn-day-picker[hidden] {{
+    display: none;
+}}
+body[data-xwn-view="news"] .xwn-period-search-summary {{
+    margin: 4px 2px 14px;
+    padding: 11px 14px;
+    border: 1px solid #7695ac;
+    border-radius: 10px;
+    color: #f0f7fc;
+    background: linear-gradient(180deg, #446782, #2c4b65);
+    font-size: 13px;
+    font-weight: 600;
+}}
+body[data-xwn-view="news"] .xwn-period-search-summary[hidden] {{
+    display: none;
+}}
+body[data-xwn-view="news"] .xwn-day-picker-heading {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    color: #f0f7fc;
+    font-weight: 700;
+    font-size: 13px;
+}}
+body[data-xwn-view="news"] .xwn-day-period-note {{
+    color: #c8dce9;
+    font-weight: 500;
+    font-size: 12px;
+}}
+body[data-xwn-view="news"] .xwn-day-picker-controls {{
+    display: flex;
+    align-items: stretch;
+    gap: 7px;
+}}
+body[data-xwn-view="news"] .xwn-day-rail {{
+    display: flex;
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    scrollbar-color: #9ab4c8 transparent;
+    scroll-behavior: smooth;
+    padding-bottom: 5px;
+}}
+body[data-xwn-view="news"] .xwn-day-tile {{
+    position: relative;
+    min-width: 0;
+    min-height: 74px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 7px 8px;
+    border-radius: 10px;
+    border: 1px solid #7695ac;
+    background: linear-gradient(180deg, #446782, #2c4b65);
+    color: #eff6fc;
+    box-shadow: inset 0 1px rgba(255,255,255,.14);
+    cursor: pointer;
+    font-family: inherit;
+}}
+body[data-xwn-view="news"] .xwn-day-tile:hover {{
+    background: linear-gradient(180deg, #567c9a, #3c617f);
+}}
+body[data-xwn-view="news"] .xwn-day-tile.is-active {{
+    border-color: #edf6fd;
+    background: linear-gradient(180deg, #829fb7, #547792);
+    box-shadow: inset 0 1px rgba(255,255,255,.4), 0 3px 9px rgba(0,0,0,.2);
+}}
+body[data-xwn-view="news"] .xwn-day-tile:focus-visible,
+body[data-xwn-view="news"] .xwn-day-scroll:focus-visible {{
+    outline: 3px solid #eaf5fe;
+    outline-offset: 2px;
+}}
+body[data-xwn-view="news"] .xwn-day-icon {{
+    position: absolute;
+    top: 6px;
+    left: 8px;
+    color: #d3e2ed;
+    font-size: 15px;
+    line-height: 1;
+}}
+body[data-xwn-view="news"] .xwn-day-weekday {{
+    color: #dceaf4;
+    font-size: 11px;
+    font-weight: 600;
+}}
+body[data-xwn-view="news"] .xwn-day-date {{
+    color: #fff;
+    font-size: 12px;
+    white-space: nowrap;
+}}
+body[data-xwn-view="news"] .xwn-day-date strong {{
+    font-size: 17px;
+}}
+body[data-xwn-view="news"] .xwn-day-tile-count {{
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    color: #e7f2fa;
+    font-size: 10px;
+    font-weight: 700;
+}}
+body[data-xwn-view="news"] .xwn-day-picker[data-period="7"] .xwn-day-tile {{
+    flex: 1 0 0;
+    min-width: 88px;
+}}
+body[data-xwn-view="news"] .xwn-day-picker[data-period="30"] .xwn-day-tile {{
+    flex: 0 0 100px;
+}}
+body[data-xwn-view="news"] .xwn-day-scroll {{
+    flex: 0 0 30px;
+    border: 1px solid #859fb4;
+    border-radius: 9px;
+    background: linear-gradient(180deg,#5b7d98,#31526d);
+    color: #f1f7fc;
+    font-size: 23px;
+    cursor: pointer;
+}}
+body[data-xwn-view="news"] .xwn-day-picker[data-period="7"] .xwn-day-scroll {{
+    display: none;
+}}
+body[data-xwn-view="news"] .xwn-day-picker ~ .day-group {{
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    margin: 0;
+    overflow: visible;
+}}
+body[data-xwn-view="news"] .xwn-day-picker ~ .day-group > summary {{
+    display: none;
+}}
+body[data-xwn-view="news"] .xwn-day-picker ~ .day-group .day-body {{
+    border-top: 0;
+    padding: 4px 2px 12px;
+}}
+body[data-xwn-view="news"] .xwn-day-content-heading {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 0 4px 10px;
+    color: #f4f8fc;
+}}
+body[data-xwn-view="news"] .xwn-day-content-heading h3 {{
+    font-size: 17px;
+    font-weight: 700;
+    margin: 0;
+}}
+body[data-xwn-view="news"] .xwn-day-content-count {{
+    color: #cddfea;
+    font-size: 12px;
+}}
+body[data-xwn-view="news"] .xwn-day-empty {{
+    color: #d5e5f1;
+    padding: 28px 14px;
+    border: 1px dashed #7b9ab2;
+    border-radius: 12px;
+    text-align: center;
+}}
+body[data-xwn-view="news"] .xwn-day-empty[hidden] {{
+    display: none;
+}}
+@media (max-width: 850px) {{
+    body[data-xwn-view="news"] .xwn-day-picker[data-period="7"] .xwn-day-tile {{
+        flex: 0 0 95px;
+    }}
+}}
+
+/* G2.2a : navigation fluide entre les trois périodes. */
+body[data-xwn-view="news"] .period-tab.is-period-loading {{
+    cursor: progress;
+}}
+
+/* G2.1b - Cadre identique entre Tableau de bord et Nouveautés.
+   La liste des résultats défile à l'intérieur du cadre, pas le cadre. */
+@media (min-width: 1101px) and (min-height: 700px) {{
+    body[data-xwn-view="news"] .wrap {{
+        padding-bottom: 14px !important;
+    }}
+    body[data-xwn-view="news"] .xwn-layout {{
+        height: calc(100dvh - 28px);
+        min-height: 0;
+    }}
+    body[data-xwn-view="news"] .xwn-main {{
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        min-height: 0;
+        overflow: hidden;
+        padding-bottom: 30px;
+    }}
+    body[data-xwn-view="news"] .xwn-main .hero,
+    body[data-xwn-view="news"] .xwn-main .toolbar {{
+        flex: 0 0 auto;
+    }}
+    body[data-xwn-view="news"] .xwn-full-events {{
+        flex: 1 1 0;
+        min-height: 0;
+        margin-top: 18px;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        scrollbar-gutter: stable;
+        padding-right: 8px;
+    }}
+}}
+
+
+/* G2.5 — Synopsis au survol de la seule affiche, hors de la grille. */
+body[data-xwn-view="news"] .xwn-media-poster[data-synopsis-id],
+body[data-xwn-view="dashboard"] .xwn-poster-placeholder[data-synopsis-id] {{
+    cursor: help;
+}}
+body[data-xwn-view="news"] .xwn-media-poster[data-synopsis-id]:focus-visible,
+body[data-xwn-view="dashboard"] .xwn-poster-placeholder[data-synopsis-id]:focus-visible {{
+    outline: 3px solid #e6f4fd;
+    outline-offset: 3px;
+}}
+.xwn-synopsis-popup {{
+    position: fixed;
+    z-index: 9999;
+    box-sizing: border-box;
+    width: min(390px, calc(100vw - 24px));
+    max-height: min(330px, calc(100vh - 24px));
+    overflow-y: auto;
+    padding: 14px 16px;
+    border: 1px solid #b2cadc;
+    border-radius: 12px;
+    background: #254760;
+    color: #f3f8fc;
+    box-shadow: 0 15px 32px rgba(0,0,0,.4);
+    font-size: 13px;
+    line-height: 1.45;
+    pointer-events: none;
+}}
+.xwn-synopsis-popup[hidden] {{ display: none !important; }}
+.xwn-synopsis-popup strong {{ display:block; font-size: 14px; margin-bottom: 8px; }}
+.xwn-synopsis-popup p {{ margin: 0; white-space: pre-wrap; }}
+.xwn-synopsis-source {{ margin-top: 9px; font-size: 11px; color: #bfd6e7; }}
+.xwn-tmdb-credits {{ margin: 14px 4px 4px; padding: 10px 12px; border-top: 1px solid rgba(200,218,231,.32); color:#d5e5ef; font-size:12px; }}
+.xwn-tmdb-credits a {{ color:#c1e3ff; }}
+.xwn-tmdb-credits img {{ height:28px; width:auto; max-width:110px; object-fit:contain; vertical-align:middle; margin-right:12px; }}
+
+
+
+/* G2.6a - Palette Paramètres harmonisée avec le bleu acier.
+   Les champs restent plus foncés pour conserver la lisibilité. */
+body[data-xwn-view="settings"] #settingsModal {{
+    --settings-bg: #304e68;
+    --settings-alt: #2b4963;
+    --settings-section: #33536f;
+    --settings-section-2: #2e4d68;
+    --settings-section-3: #355570;
+    --settings-line: #66869d;
+    --modal-border: #8ca5ba;
+    --control-border: #7190a6;
+    --control-border-soft: #57778e;
+    --category-border: #63839c;
+    --country-enable-border: #6587a0;
+    --country-enable-bg: #345471;
+    --category-head-bg: #3d5d78;
+    --mini-border: #7693a8;
+    --mini-bg: #2b4963;
+    --mini-text: #f0f6fa;
+    --category-hover-bg: #42637f;
+    --button-bg: #294762;
+    --button-hover: #3c617f;
+    --secondary-bg: #33536e;
+    --secondary-text: #f4f8fc;
+    --input-bg: #243f59;
+    --active-tab-bg: #5e7f9a;
+    --country-tab-text: #e4eef6;
+    --muted-2: #d3e2ef;
+    --muted-3: #c5d9e8;
+    --label: #e3edf6;
+    --toggle-text: #f3f8fc;
+    --email-events-text: #edf5fb;
+    --info-strong: #f0f6fa;
+}}
+body[data-xwn-view="settings"] #settingsModal > .modal-card {{
+    background: linear-gradient(180deg, #375771 0%, #2d4b65 100%);
+    border-color: #82a0b6;
+}}
+body[data-xwn-view="settings"] #settingsModal .modal-head {{
+    background: linear-gradient(180deg, #44647f 0%, #35556f 100%);
+}}
+body[data-xwn-view="settings"] #settingsModal .settings-tools {{
+    background: #355571;
+}}
+body[data-xwn-view="settings"] #settingsModal .settings-layout {{
+    background: #31516c;
+}}
+body[data-xwn-view="settings"] #settingsModal .country-content {{
+    background: #31516b;
+}}
+body[data-xwn-view="settings"] #settingsModal .category-column {{
+    background: #2b4862;
+}}
+body[data-xwn-view="settings"] #settingsModal .country-tab.active:not(.monitored) {{
+    box-shadow: inset 0 0 0 1px #98b3c5;
+}}
+body[data-xwn-view="settings"] #settingsModal .xwn-tmdb-credits img {{
+    width: 70px;
+    height: auto;
+    max-width: 70px;
+    vertical-align: middle;
+    margin-right: 12px;
+}}
+
+/* G2.6 - Paramètres en troisième vue dans le cadre métallique commun.
+   Le formulaire existant n'est plus une fenêtre superposée. */
+body[data-xwn-view="settings"] .wrap {{
+    padding-bottom: 14px !important;
+}}
+body[data-xwn-view="settings"] .xwn-layout {{
+    height: calc(100dvh - 28px);
+    min-height: 0;
+}}
+body[data-xwn-view="settings"] .xwn-main {{
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    padding-bottom: 25px;
+}}
+body[data-xwn-view="settings"] .xwn-main > :not(.hero):not(#settingsModal):not(script) {{
+    display: none !important;
+}}
+body[data-xwn-view="settings"] .xwn-main > .hero {{
+    flex: 0 0 auto;
+}}
+body[data-xwn-view="settings"] .hero .xwn-overview-heading,
+body[data-xwn-view="settings"] .hero .quick-status,
+body[data-xwn-view="settings"] .hero .hero-sub {{
+    display: none !important;
+}}
+body[data-xwn-view="settings"] .xwn-main .hero-top {{
+    margin-bottom: 18px;
+}}
+body[data-xwn-view="settings"] #settingsModal {{
+    display: flex;
+    position: relative;
+    inset: auto;
+    z-index: auto;
+    width: 100%;
+    flex: 1 1 0;
+    min-height: 0;
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
+    margin: 0;
+    overflow: hidden;
+    background: transparent;
+}}
+body[data-xwn-view="settings"] #settingsModal > .modal-card {{
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: none;
+    max-width: none;
+    border-radius: 14px;
+    box-shadow: inset 0 1px rgba(255,255,255,.10), 0 7px 17px rgba(0,0,0,.15);
+}}
+body[data-xwn-view="settings"] #settingsModal .modal-close {{
+    display: none;
+}}
+body[data-xwn-view="settings"] #settingsModal .settings-layout {{
+    min-height: 320px;
+}}
+@media (max-width: 700px), (max-height: 690px) {{
+    body[data-xwn-view="settings"] .xwn-layout {{
+        height: auto;
+        min-height: calc(100dvh - 28px);
+    }}
+    body[data-xwn-view="settings"] .xwn-main {{
+        height: auto;
+        overflow: visible;
+        min-height: 0;
+    }}
+    body[data-xwn-view="settings"] #settingsModal {{
+        flex: 0 0 auto;
+        overflow: visible;
+        min-height: 580px;
+    }}
+    body[data-xwn-view="settings"] #settingsModal > .modal-card {{
+        height: auto;
+        min-height: 580px;
+        overflow: visible;
+    }}
+    body[data-xwn-view="settings"] #settingsForm {{
+        overflow-y: visible;
+    }}
+}}
+
+
+/* G2.6c — Actions manuelles dans la colonne, statuts superposes sans tasser la langue. */
+.xwn-side-bottom {{
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+}}
+.xwn-side-bottom .xwn-metal-button {{
+    flex: 0 0 auto;
+    min-height: 43px;
+    font-family: inherit;
+    font-size: 13px;
+}}
+/* La largeur reserve l'ancienne place des deux indicateurs : API et langue ne glissent pas. */
+.xwn-main .hero-actions .xwn-status-stack {{
+    position: relative;
+    flex: 0 0 366px;
+    min-height: 34px;
+}}
+.xwn-main .hero-actions .xwn-status-stack .status-pill {{
+    margin-left: 0 !important;
+}}
+.xwn-main .hero-actions .xwn-status-stack #backupStatusPill {{
+    position: absolute;
+    top: 24px;
+    left: 0;
+}}
+@media (max-width: 700px) {{
+    .xwn-main .hero-actions .xwn-status-stack {{
+        flex-basis: 250px;
+    }}
+}}
 </style>
 </head>
 <body>
 <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+<div id="xwnSynopsisPopup" class="xwn-synopsis-popup" role="status" aria-live="polite" hidden></div>
 <div class="wrap">
+<div class="xwn-layout">
+    <span class="xwn-screw xwn-tl" aria-hidden="true"></span>
+    <span class="xwn-screw xwn-tr" aria-hidden="true"></span>
+    <span class="xwn-screw xwn-bl" aria-hidden="true"></span>
+    <span class="xwn-screw xwn-br" aria-hidden="true"></span>
+
+<aside class="xwn-sidebar">
+    <div class="xwn-brand">
+        <img src="/app-logo.png" alt="" class="xwn-brand-logo">
+        <div>
+            <strong>Xtream What's New</strong>
+            <small class="xwn-version-badge">v{html.escape(APP_VERSION)}</small>
+        </div>
+    </div>
+
+    <nav class="xwn-side-nav"
+         aria-label="{L('Navigation principale', 'Main navigation')}">
+        <a class="xwn-side-link active" href="#xwn-home">
+            <span>⌂</span> {L('Tableau de bord', 'Dashboard')}
+        </a>
+        <a class="xwn-side-link" href="#events">
+            <span>▣</span> {L('Nouveautés', "What's new")}
+        </a>
+        <button type="button" class="xwn-side-link" id="openSettings">
+            <span>⚙</span> {L('Paramètres', 'Settings')}
+        </button>
+    </nav>
+
+    <div class="xwn-side-bottom">
+        <button type="button" class="xwn-metal-button" id="runBackupQuick">
+            💾 {L('Sauvegarder maintenant', 'Back up now')}
+        </button>
+        <button type="button" class="xwn-metal-button" id="runScanQuick">
+            ↻ {L('Scanner maintenant', 'Scan now')}
+        </button>
+    </div>
+</aside>
+
+<div class="xwn-main" id="xwn-home">
+
 
 <header class="hero">
     <div class="hero-top">
         <div>
             <div class="eyebrow">Monitoring Xtream · <span id="monitorCountryDisplay">{html.escape(country_display)}</span></div>
-            <h1 class="app-title"><img class="app-logo" src="/app-logo.png?v={html.escape(APP_VERSION)}" alt="" aria-hidden="true"><span>{html.escape(APP_NAME)}</span><span class="version-badge">v{html.escape(APP_VERSION)}</span></h1>
+            <h1 class="xwn-page-title">{L("Tableau de bord", "Dashboard")}</h1>
             <div class="hero-sub">{total_changes} {L("changement(s) sur la période sélectionnée", "change(s) in the selected period")}</div>
         </div>
         <div class="hero-actions">
-            <div class="status-pill {api_class}">
-                <span class="status-dot"></span>
-                {html.escape(api_label)}
-            </div>
-            <div class="status-pill {backup["class"]}" id="backupStatusPill" title="{html.escape(str(backup["count"]))} {L("sauvegarde(s) conservée(s)", "backup(s) kept")}">
-                <span class="status-dot"></span>
-                <span id="backupStatusText">{html.escape(backup["label"])} · {html.escape(backup["detail"])}</span>
+            <div class="xwn-status-stack">
+                <div class="status-pill {api_class}">
+                    <span class="status-dot"></span>
+                    {html.escape(api_label)}
+                </div>
+                <div class="status-pill {backup["class"]}" id="backupStatusPill" title="{html.escape(str(backup["count"]))} {L("sauvegarde(s) conservée(s)", "backup(s) kept")}">
+                    <span class="status-dot"></span>
+                    <span id="backupStatusText">{html.escape(backup["label"])} · {html.escape(backup["detail"])}</span>
+                </div>
             </div>
             <form method="post" action="/language" class="language-switch" title="{L("Langue de l’interface et des emails", "Interface and email language")}">
                 <input type="hidden" name="return_days" value="{days}">
+                <input type="hidden" name="return_view" id="xwnReturnView" value="dashboard">
                 <span aria-hidden="true" style="display:{'inline-flex' if lang == 'fr' else 'none'};align-items:center;">
                     <svg width="22" height="15" viewBox="0 0 30 20" style="border-radius:2px;display:block;">
                         <rect width="10" height="20" x="0" fill="#0055A4"/>
@@ -5694,18 +8356,15 @@ code {{
                 </select>
             </form>
 
-            <button type="button"
-                    class="theme-switch"
-                    id="themeSwitch"
-                    title="{L("Changer de thème", "Change theme")}"
-                    aria-label="{L("Changer de thème", "Change theme")}">
-                <span id="themeSwitchIcon" aria-hidden="true">☀️</span>
-                <span id="themeSwitchText">{L("Clair", "Light")}</span>
-            </button>
+
         </div>
     </div>
 
-    <div class="quick-status">
+
+<div class="xwn-overview-heading">
+    <h2>{L("Vue générale", "Overview")}</h2>
+</div>
+<div class="quick-status">
         <div class="quick">
             <div class="quick-label">{L("Dernier scan", "Latest scan")}</div>
             <div class="quick-value" id="lastScanValue">{html.escape(scan_status.get("last_detail", "—"))}</div>
@@ -5774,45 +8433,82 @@ code {{
                placeholder="{L("Rechercher un film, une série, un épisode…", "Search a movie, series or episode…")}"
                autocomplete="off">
 
-        <div class="toolbar-actions">
-            <button class="settings-btn" id="openSettings">⚙️ {L("Paramètres", "Settings")}</button>
-            <button class="refresh-btn" onclick="location.reload()">
-                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px;">
-                    <path d="M20 6v5h-5"/>
-                    <path d="M4 18v-5h5"/>
-                    <path d="M6.1 9a7 7 0 0 1 11.5-2.6L20 11"/>
-                    <path d="M17.9 15a7 7 0 0 1-11.5 2.6L4 13"/>
-                </svg>{L("Actualiser", "Refresh")}
-            </button>
-            <button type="button" class="scan-now-btn" id="runScanQuick">{L("Scanner maintenant", "Scan now")}</button>
-            <button type="button" class="backup-now-btn" id="runBackupQuick">{L("Sauvegarder maintenant", "Back up now")}</button>
-        </div>
     </div>
 
-    <div class="filters">
-        <button class="filter-btn active" data-filter="all">{L("Tout", "All")}</button>
-        <button class="filter-btn" data-filter="film">{L("Films", "Movies")}</button>
-        <button class="filter-btn" data-filter="serie">{L("Séries", "Series")}</button>
-        <button class="filter-btn" data-filter="episode">{L("Épisodes", "Episodes")}</button>
-        <button class="filter-btn" data-filter="categorie">{L("Catégories", "Categories")}</button>
-        <button class="filter-btn" data-filter="suppression">{L("Suppressions", "Removals")}</button>
-        <button class="filter-btn" data-filter="renommage">{L("Renommages", "Renames")}</button>
+    <div class="filters xwn-filter-groups">
+        <div class="xwn-filter-group xwn-content-filters">
+            <span class="xwn-filter-label">{L("Nouveaux contenus", "New content")}</span>
+            <div class="xwn-filter-buttons">
+                <button class="filter-btn" data-filter="film">{L("Films", "Movies")}</button>
+                <button class="filter-btn" data-filter="serie">{L("Séries", "Series")}</button>
+                <button class="filter-btn" data-filter="episode">{L("Épisodes", "Episodes")}</button>
+            </div>
+        </div>
+        <div class="xwn-filter-group xwn-catalog-filters">
+            <span class="xwn-filter-label">{L("Changements du catalogue", "Catalogue changes")}</span>
+            <div class="xwn-filter-buttons">
+                <button class="filter-btn" data-filter="categorie">{L("Catégories", "Categories")}</button>
+                <button class="filter-btn" data-filter="suppression">{L("Suppressions", "Removals")}</button>
+                <button class="filter-btn" data-filter="renommage">{L("Renommages", "Renames")}</button>
+            </div>
+        </div>
     </div>
 </nav>
 
-<section class="stats">
-    <div class="stat"><strong>{count("movie")}</strong><span>{L("Nouveaux films", "New movies")}</span></div>
-    <div class="stat"><strong>{count("series")}</strong><span>{L("Nouvelles séries", "New series")}</span></div>
-    <div class="stat"><strong>{count("episode")}</strong><span>{L("Nouveaux épisodes", "New episodes")}</span></div>
-    <div class="stat"><strong>{count("vod_category","series_category")}</strong><span>{L("Nouvelles catégories", "New categories")}</span></div>
-    <div class="stat"><strong>{count("movie_removed","series_removed","episode_removed","vod_category_removed","series_category_removed")}</strong><span>{L("Suppressions", "Removals")}</span></div>
-    <div class="stat"><strong>{count("vod_category_renamed","series_category_renamed")}</strong><span>{L("Renommages", "Renames")}</span></div>
+
+<div class="xwn-stats-heading">
+    <h2>{L("Nouveautés", "What's new")}</h2>
+    <span>{L("Période sélectionnée", "Selected period")}</span>
+</div>
+<section class="stats xwn-interactive-stats">
+    <button type="button" class="stat xwn-stat-button" data-target-filter="film" aria-pressed="false"><strong>{count("movie")}</strong><span>{L("Nouveaux films", "New movies")}</span></button>
+    <button type="button" class="stat xwn-stat-button" data-target-filter="serie" aria-pressed="false"><strong>{count("series")}</strong><span>{L("Nouvelles séries", "New series")}</span></button>
+    <button type="button" class="stat xwn-stat-button" data-target-filter="episode" aria-pressed="false"><strong>{count("episode")}</strong><span>{L("Nouveaux épisodes", "New episodes")}</span></button>
+    <button type="button" class="stat xwn-stat-button" data-target-filter="categorie" aria-pressed="false"><strong>{count("vod_category","series_category")}</strong><span>{L("Nouvelles catégories", "New categories")}</span></button>
+    <button type="button" class="stat xwn-stat-button" data-target-filter="suppression" aria-pressed="false"><strong>{count("movie_removed","series_removed","episode_removed","vod_category_removed","series_category_removed")}</strong><span>{L("Suppressions", "Removals")}</span></button>
+    <button type="button" class="stat xwn-stat-button" data-target-filter="renommage" aria-pressed="false"><strong>{count("vod_category_renamed","series_category_renamed")}</strong><span>{L("Renommages", "Renames")}</span></button>
 </section>
 
+
+<section class="xwn-home-content"
+         aria-label="{L('Aperçu du catalogue', 'Catalogue preview')}">
+
+    <div class="xwn-recent-panel">
+        <div class="xwn-content-heading">
+            <h2 id="xwnRecentTitle">
+                {L("Derniers ajouts", "Latest additions")}
+            </h2>
+            <button type="button" class="xwn-view-all"
+                    id="xwnViewAll">
+                {L("Voir toutes les nouveautés", "View all changes")} ›
+            </button>
+        </div>
+
+        <div id="xwnRecentItems" class="xwn-recent-list"></div>
+
+        <p id="xwnRecentEmpty" class="xwn-recent-empty"
+           hidden>
+            {L("Aucun événement pour cette sélection.",
+               "No events for this selection.")}
+        </p>
+    </div>
+
+    <aside class="xwn-catalog-panel">
+        <div class="xwn-content-heading">
+            <h2>{L("Catalogue suivi", "Monitored catalogue")}</h2>
+        </div>
+        <div id="xwnCatalogContent"></div>
+    </aside>
+</section>
+
+<details class="xwn-full-events" id="xwnFullEvents">
+    <summary>{L("Afficher la liste complète des événements",
+                "Show the complete event list")}</summary>
 <main id="events">
     {events_markup}
     <div id="noResults" class="no-results">{L("Aucun résultat avec ces filtres.", "No results with these filters.")}</div>
 </main>
+</details>
 
 {watcher_errors_section()}
 
@@ -5839,15 +8535,441 @@ code {{
 
 {settings_modal()}
 
+</div><!-- xwn-main -->
+</div><!-- xwn-layout -->
 </div>
 
 <script>
+
+/* G1.2c : aperçu à partir des événements existants */
+window.addEventListener('DOMContentLoaded', () => {{
+    const list = document.getElementById('xwnRecentItems');
+    const empty = document.getElementById('xwnRecentEmpty');
+    const title = document.getElementById('xwnRecentTitle');
+    const catalog = document.getElementById('xwnCatalogContent');
+    const full = document.getElementById('xwnFullEvents');
+    const allButton = document.getElementById('xwnViewAll');
+
+    if (!list || !empty || !title || !full) return;
+
+    const fr = document.documentElement.lang !== 'en';
+
+    // Réutiliser la carte Catalogue suivi déjà rendue :
+    // les mises à jour de ses identifiants continueront à fonctionner.
+    const catalogCard = document.querySelector(
+        '.system > .system-card'
+    );
+    if (catalog && catalogCard) {{
+        const systemPanel = catalogCard.parentElement;
+        const systemCards = systemPanel
+            ? [...systemPanel.querySelectorAll(':scope > .system-card')]
+            : [];
+
+        if (systemCards.length === 2) {{
+            // Conserver les éléments et leurs identifiants.
+            // Le déplacement ne duplique pas les données.
+            catalog.appendChild(systemCards[0]);
+            catalog.appendChild(systemCards[1]);
+
+            systemPanel.classList.add('xwn-system-relocated');
+        }} else {{
+            console.warn(
+                'G1.3c : structure système inattendue, aucun déplacement'
+            );
+        }}
+    }}
+
+    // Conserver les cartes originales dans la liste complète.
+    const originals = [
+        ...document.querySelectorAll('#events .event-card')
+    ];
+
+    function eventTimestamp(card) {{
+        const meta = card.querySelector('.event-meta');
+        const text = meta ? meta.textContent : '';
+        const match = text.match(
+            /(\\d{{2}})\\/(\\d{{2}})(?:\\/(\\d{{4}}))?\\s+(\\d{{2}}):(\\d{{2}})/
+        );
+        if (!match) return 0;
+        const year = match[3]
+            ? Number(match[3])
+            : new Date().getFullYear();
+
+        return Date.UTC(
+            year,
+            Number(match[2]) - 1,
+            Number(match[1]),
+            Number(match[4]),
+            Number(match[5])
+        );
+    }}
+
+    function selectedFilter() {{
+        const active = document.querySelector('.filter-btn.active');
+        return active ? active.dataset.filter : 'all';
+    }}
+
+    function buildRow(card) {{
+        const row = document.createElement('div');
+        row.className = 'xwn-recent-row';
+
+        const poster = document.createElement('div');
+        poster.className = 'xwn-poster-placeholder';
+        poster.textContent = '▧';
+
+        // G2.5a : les six affiches du Tableau de bord réutilisent les
+        // identifiants TMDb de leurs cartes originales (films/séries/épisodes).
+        // Aucun appel au fournisseur et aucune requête supplémentaire au scan.
+        const sourcePoster = card.querySelector('.xwn-media-poster[data-synopsis-id]');
+        if (sourcePoster) {{
+            poster.dataset.synopsisKind = sourcePoster.dataset.synopsisKind;
+            poster.dataset.synopsisId = sourcePoster.dataset.synopsisId;
+            poster.tabIndex = 0;
+            poster.setAttribute('role', 'button');
+            poster.setAttribute('aria-label', sourcePoster.getAttribute('aria-label') || 'Synopsis');
+        }} else {{
+            poster.setAttribute('aria-hidden', 'true');
+        }}
+
+        // G1.4b.3 : image facultative du fournisseur.
+        const posterUrl = card.dataset.poster || '';
+
+        if (posterUrl) {{
+            const img = document.createElement('img');
+            img.alt = '';
+            img.loading = 'eager';
+            img.decoding = 'async';
+            img.referrerPolicy = 'no-referrer';
+
+            // On conserve le symbole jusqu'au chargement.
+            // En cas d'erreur, il reste affiché.
+            img.addEventListener('load', () => {{
+                poster.replaceChildren(img);
+            }}, {{once: true}});
+
+            img.src = posterUrl;
+        }}
+
+        const details = document.createElement('div');
+        details.className = 'xwn-recent-details';
+
+        const name = document.createElement('div');
+        name.className = 'xwn-recent-name';
+        name.textContent =
+            card.querySelector('.event-title')?.textContent?.trim()
+            || '—';
+
+        const meta = document.createElement('div');
+        meta.className = 'xwn-recent-meta';
+
+        const category = card.querySelector('.event-category');
+        const originalMeta = card.querySelector('.event-meta');
+        const kind = card.dataset.filter;
+
+        const labels = fr
+            ? {{film:'Film',serie:'Série',episode:'Épisode',
+               categorie:'Catégorie',suppression:'Suppression',
+               renommage:'Renommage'}}
+            : {{film:'Movie',serie:'Series',episode:'Episode',
+               categorie:'Category',suppression:'Removal',
+               renommage:'Rename'}};
+
+        const parts = [labels[kind] || kind];
+
+        if (category?.textContent?.trim()) {{
+            parts.push(category.textContent.trim());
+        }}
+
+        const date = originalMeta?.textContent?.match(
+            /\\d{{2}}\\/\\d{{2}}(?:\\/\\d{{4}})?\\s+\\d{{2}}:\\d{{2}}/
+        );
+        if (date) parts.push(date[0]);
+
+        meta.textContent = parts.join(' · ');
+
+        details.append(name, meta);
+        row.append(poster, details);
+        return row;
+    }}
+
+    function updatePreview() {{
+        const filter = selectedFilter();
+
+        let available = originals.filter(card => {{
+            const kind = card.dataset.filter;
+            if (filter === 'all') {{
+                return ['film','serie','episode'].includes(kind);
+            }}
+            return kind === filter;
+        }});
+
+        available = available
+            .map((card, index) => ({{
+                card, index, time: eventTimestamp(card)
+            }}))
+            .sort((a,b) => b.time - a.time || a.index - b.index)
+            .slice(0,6);
+
+        list.replaceChildren(
+            ...available.map(item => buildRow(item.card))
+        );
+
+        empty.hidden = available.length !== 0;
+
+        const labels = fr
+            ? {{all:'Derniers ajouts',
+               film:'Derniers films',
+               serie:'Dernières séries',
+               episode:'Derniers épisodes',
+               categorie:'Dernières catégories',
+               suppression:'Dernières suppressions',
+               renommage:'Derniers renommages'}}
+            : {{all:'Latest additions',
+               film:'Latest movies',
+               serie:'Latest series',
+               episode:'Latest episodes',
+               categorie:'Latest categories',
+               suppression:'Latest removals',
+               renommage:'Latest renames'}};
+
+        title.textContent = labels[filter] || labels.all;
+    }}
+
+    // La sélection existante pilote aussi l'aperçu.
+    document.querySelectorAll('.filter-btn').forEach(button => {{
+        new MutationObserver(updatePreview).observe(button, {{
+            attributes:true,
+            attributeFilter:['class']
+        }});
+    }});
+
+    allButton?.addEventListener('click', () => {{
+        full.open = true;
+        full.scrollIntoView({{
+            behavior:'smooth',
+            block:'start'
+        }});
+    }});
+
+    // Le lien Nouveautés du menu continue d'ouvrir
+    // les résultats complets.
+    document.querySelectorAll(
+        '.xwn-side-nav a[href="#events"]'
+    ).forEach(link => {{
+        link.addEventListener('click', () => {{
+            full.open = true;
+        }});
+    }});
+
+    updatePreview();
+}});
+
+
+
+/* G1.3b.2 - Navigation persistante et URL */
+window.addEventListener('DOMContentLoaded', () => {{
+    const full = document.getElementById('xwnFullEvents');
+    const dashboard = document.querySelector(
+        '.xwn-side-nav a[href="#xwn-home"]'
+    );
+    const news = document.querySelector(
+        '.xwn-side-nav a[href="#events"]'
+    );
+    const viewAll = document.getElementById('xwnViewAll');
+    const heading = document.querySelector('.xwn-page-title');
+    const settings = document.getElementById('openSettings');
+    const settingsPanel = document.getElementById('settingsModal');
+    const returnView = document.getElementById('xwnReturnView');
+
+    if (!full || !dashboard || !news || !settings || !settingsPanel) {{
+        console.error('G1.3b.2 : navigation introuvable');
+        return;
+    }}
+
+    const dashboardTitle = heading?.textContent || '';
+    let lastContentView = 'dashboard';
+
+    function switchView(view) {{
+        const isNews = view === 'news';
+        const isSettings = view === 'settings';
+        const wasSettings = document.body.dataset.xwnView === 'settings';
+
+        /* G1.3b.3 - Tableau de bord sur aujourd'hui */
+        if (view === 'dashboard') {{
+            const url = new URL(window.location.href);
+            const currentDays = url.searchParams.get('days') || '1';
+
+            // Le tableau de bord doit utiliser les données du jour réellement
+            // rendues par le serveur, même après navigation AJAX 7/30 jours.
+            if (currentDays !== '1' || {days} !== 1) {{
+                url.searchParams.set('days', '1');
+                url.searchParams.set('view', 'dashboard');
+
+                window.location.assign(
+                    url.pathname + url.search
+                );
+                return;
+            }}
+        }}
+
+
+        if (!isSettings) lastContentView = view;
+        document.body.dataset.xwnView = view;
+        full.open = isNews;
+        settingsPanel.classList.toggle('open', isSettings);
+        settingsPanel.setAttribute('aria-hidden', isSettings ? 'false' : 'true');
+        if (returnView) returnView.value = view;
+
+        // G2.1 : l'aperçu global reste possible sur le Tableau de bord.
+        // Sur Nouveautés, sélectionner Films si aucun filtre n'est actif.
+        if (isNews && !document.querySelector('.filter-btn.active')) {{
+            document.querySelector('.filter-btn[data-filter="film"]')?.click();
+        }}
+
+        const url = new URL(window.location.href);
+        url.searchParams.set('view', view);
+        history.replaceState(
+            null, '',
+            url.pathname + url.search + url.hash
+        );
+
+        if (heading) {{
+            heading.textContent = isSettings
+                ? (document.documentElement.lang === 'en'
+                    ? 'Settings' : 'Paramètres')
+                : isNews
+                    ? (document.documentElement.lang === 'en'
+                        ? "What's new" : 'Nouveautés')
+                    : dashboardTitle;
+        }}
+
+        dashboard.classList.toggle('active', view === 'dashboard');
+        news.classList.toggle('active', isNews);
+        settings.classList.toggle('active', isSettings);
+
+        dashboard.setAttribute(
+            'aria-current', view === 'dashboard' ? 'page' : 'false'
+        );
+        news.setAttribute(
+            'aria-current', isNews ? 'page' : 'false'
+        );
+        settings.setAttribute(
+            'aria-current', isSettings ? 'page' : 'false'
+        );
+
+        if (isSettings !== wasSettings) {{
+            window.xwnOnSettingsViewChange?.(isSettings);
+        }}
+
+        if (isNews) {{
+            document.querySelectorAll('#events > details.section')
+                .forEach(section => {{
+                    if (section.style.display !== 'none') {{
+                        section.open = true;
+                    }}
+                }});
+        }}
+
+        window.scrollTo({{top:0, behavior:'instant'}});
+    }}
+
+    dashboard.addEventListener('click', event => {{
+        event.preventDefault();
+        switchView('dashboard');
+    }});
+
+    news.addEventListener('click', event => {{
+        event.preventDefault();
+        switchView('news');
+    }});
+
+    viewAll?.addEventListener('click', () => {{
+        switchView('news');
+    }});
+
+    settings.addEventListener('click', () => switchView('settings'));
+    window.xwnSwitchView = switchView;
+    window.xwnLeaveSettings = () => switchView(lastContentView);
+
+    const initial = new URLSearchParams(
+        window.location.search
+    ).get('view');
+
+    switchView(initial === 'news' ? 'news' : initial === 'settings' ? 'settings' : 'dashboard');
+}});
+
 const searchInput = document.getElementById('searchInput');
 const filterButtons = [...document.querySelectorAll('.filter-btn')];
-const cards = [...document.querySelectorAll('.event-card')];
-const details = [...document.querySelectorAll('#events .section')];
-const dayGroups = [...document.querySelectorAll('#events .day-group')];
-const noResults = document.getElementById('noResults');
+
+/* G1.2b : utiliser le moteur de filtres existant */
+window.addEventListener('DOMContentLoaded', () => {{
+    const statButtons = [
+        ...document.querySelectorAll('.xwn-stat-button')
+    ];
+
+    function syncStatSelection() {{
+        const active = document.querySelector(
+            '.filter-btn.active'
+        );
+
+        const current = active
+            ? active.dataset.filter
+            : 'all';
+
+        statButtons.forEach(button => {{
+            const selected =
+                button.dataset.targetFilter === current;
+
+            button.classList.toggle(
+                'is-selected', selected
+            );
+
+            button.setAttribute(
+                'aria-pressed', String(selected)
+            );
+        }});
+    }}
+
+    statButtons.forEach(button => {{
+        button.addEventListener('click', () => {{
+            const target = button.dataset.targetFilter;
+
+            const existing = filterButtons.find(
+                item => item.dataset.filter === target
+            );
+
+            if (existing) {{
+                existing.click();
+                syncStatSelection();
+            }}
+        }});
+    }});
+
+    filterButtons.forEach(button => {{
+        const observer = new MutationObserver(
+            syncStatSelection
+        );
+
+        observer.observe(button, {{
+            attributes: true,
+            attributeFilter: ['class']
+        }});
+    }});
+
+    syncStatSelection();
+}});
+
+// G2.2a : ces nœuds sont renouvelés lorsque la période change sans recharger.
+let cards = [...document.querySelectorAll('#events .event-card')];
+let details = [...document.querySelectorAll('#events .section')];
+let dayGroups = [...document.querySelectorAll('#events .day-group')];
+let dayPicker = document.querySelector('#events .xwn-day-picker');
+let dayTiles = [...document.querySelectorAll('#events .xwn-day-tile')];
+let dayStorageKey = dayPicker ? 'xwnSelectedDay_' + dayPicker.dataset.period : '';
+const storedDay = dayStorageKey ? sessionStorage.getItem(dayStorageKey) : '';
+let activeDay = dayTiles.find(tile => tile.dataset.day === storedDay)?.dataset.day ||
+    dayTiles[0]?.dataset.day || '';
+let noResults = document.getElementById('noResults');
 const UI_LANG = {json.dumps(lang, ensure_ascii=False)};
 const TXT = {{
     change: {json.dumps(L('changement', 'change'), ensure_ascii=False)},
@@ -5899,7 +9021,13 @@ const TXT = {{
     ), ensure_ascii=False)},
     rebuildTitle: {json.dumps(L('Recréer la référence pour', 'Rebuild baseline for'), ensure_ascii=False)},
     rebuildBody1: {json.dumps(L('Les nouveautés actuellement mémorisées pour les catégories surveillées de cette zone seront nettoyées.', 'The changes currently remembered for the monitored categories in this zone will be cleared.'), ensure_ascii=False)},
-    rebuildBody2: {json.dumps(L('Au prochain scan, le catalogue présent deviendra la nouvelle référence.', 'On the next scan, the current catalogue will become the new baseline.'), ensure_ascii=False)}
+    rebuildBody2: {json.dumps(L('Au prochain scan, le catalogue présent deviendra la nouvelle référence.', 'On the next scan, the current catalogue will become the new baseline.'), ensure_ascii=False)},
+    searchPeriod: {json.dumps(L('Recherche sur', 'Search across'), ensure_ascii=False)},
+    results: {json.dumps(L('résultats', 'results'), ensure_ascii=False)},
+    result: {json.dumps(L('résultat', 'result'), ensure_ascii=False)},
+    matchingDays: {json.dumps(L('journées', 'days'), ensure_ascii=False)},
+    matchingDay: {json.dumps(L('journée', 'day'), ensure_ascii=False)},
+    days: {json.dumps(L('jours', 'days'), ensure_ascii=False)}
 }};
 
 const toastStack = document.getElementById('toastStack');
@@ -5955,8 +9083,13 @@ function cardEventCount(card) {{
 
 function applyFilters() {{
     const q = searchInput.value.trim().toLowerCase();
+    // Sur 7/30 jours, une recherche parcourt l'ensemble des journées déjà
+    // chargées. Sans recherche, l'utilisateur retrouve sa journée sélectionnée.
+    const searchingAcrossDays = Boolean(q && dayTiles.length);
+    if (dayPicker) dayPicker.hidden = searchingAcrossDays;
     let visibleCards = 0;
     let visibleSections = 0;
+    let matchingDays = 0;
 
     cards.forEach(card => {{
         const matchesKind = activeFilter === 'all' || card.dataset.filter === activeFilter;
@@ -5964,6 +9097,50 @@ function applyFilters() {{
         const show = matchesKind && matchesText;
         card.classList.toggle('hidden', !show);
         if (show) visibleCards += cardEventCount(card);
+
+        // Si un titre d'épisode correspond, l'afficher sous le nom de la série.
+        // Aucun détail superflu lorsque la recherche porte sur la série/catégorie.
+        const episodeMatches = card.querySelector('.xwn-episode-search-matches');
+        if (episodeMatches) {{
+            const inspectEpisodes = show && Boolean(q) &&
+                !(card.dataset.searchBase || '').includes(q);
+            let matchingEpisodes = 0;
+            episodeMatches.querySelectorAll('.xwn-episode-search-line').forEach(line => {{
+                const matched = inspectEpisodes &&
+                    (line.dataset.episodeSearch || '').includes(q);
+                line.hidden = !matched;
+                if (matched) matchingEpisodes++;
+            }});
+            episodeMatches.hidden = matchingEpisodes === 0;
+        }}
+    }});
+
+    // G2.4 : chaque type de contenu a ses propres categories repliables.
+    // La recherche ne deploie que les rubriques contenant des correspondances.
+    document.querySelectorAll('#events .xwn-media-category').forEach(group => {{
+        const visibleItems = [...group.querySelectorAll('.event-card')]
+            .filter(card => !card.classList.contains('hidden'));
+        const visibleCount = visibleItems.reduce((sum, card) => sum + cardEventCount(card), 0);
+        group.hidden = visibleCount === 0;
+        const countLabel = group.querySelector('.xwn-media-category-count');
+        const labelByKind = {{
+            film: [TXT.movie, TXT.movies],
+            serie: [TXT.seriesOne, TXT.seriesMany],
+            episode: [TXT.episode, TXT.episodes]
+        }};
+        const labels = labelByKind[group.dataset.contentKind] || [TXT.change, TXT.changes];
+        if (countLabel) {{
+            countLabel.textContent = `${{visibleCount}} ${{visibleCount === 1 ? labels[0] : labels[1]}}`;
+        }}
+        if (q && visibleCount > 0) {{
+            if (!group.open) {{
+                group.open = true;
+                group.dataset.xwnSearchOpened = '1';
+            }}
+        }} else if (group.dataset.xwnSearchOpened === '1') {{
+            group.open = false;
+            delete group.dataset.xwnSearchOpened;
+        }}
     }});
 
     // Dans les vues 7/30 jours, chaque journée devient une ligne repliable.
@@ -6013,9 +9190,29 @@ function applyFilters() {{
             }});
         }}
 
-        group.style.display = visibleCount > 0 ? '' : 'none';
-        if (q && visibleCount > 0) {{
-            group.open = true;
+        if (dayTiles.length) {{
+            const selected = group.dataset.day === activeDay;
+            // En recherche, afficher toutes les dates avec des correspondances.
+            // Hors recherche, revenir au seul jour sélectionné, sans le changer.
+            const showGroup = searchingAcrossDays ? visibleCount > 0 : selected;
+            if (searchingAcrossDays && showGroup) matchingDays++;
+            group.style.display = showGroup ? '' : 'none';
+            group.open = showGroup;
+            const empty = group.querySelector('.xwn-day-empty');
+            if (empty) empty.hidden = visibleCount > 0;
+            const headingCount = group.querySelector('.xwn-day-content-count');
+            if (headingCount) {{
+                headingCount.textContent = `${{visibleCount}} ${{visibleCount === 1 ? TXT.change : TXT.changes}}`;
+            }}
+            const tile = dayTiles.find(x => x.dataset.day === group.dataset.day);
+            if (tile) {{
+                tile.querySelector('.xwn-day-tile-count').textContent = String(visibleCount);
+                tile.classList.toggle('is-active', selected);
+                tile.setAttribute('aria-pressed', String(selected));
+            }}
+        }} else {{
+            group.style.display = visibleCount > 0 ? '' : 'none';
+            if (q && visibleCount > 0) group.open = true;
         }}
     }});
 
@@ -6053,11 +9250,23 @@ function applyFilters() {{
         }}
     }});
 
+    const periodSearchSummary = document.querySelector('#events .xwn-period-search-summary');
+    if (periodSearchSummary) {{
+        periodSearchSummary.hidden = !searchingAcrossDays;
+        if (searchingAcrossDays) {{
+            const days = dayPicker?.dataset.period || '';
+            periodSearchSummary.textContent =
+                `${{TXT.searchPeriod}} ${{days}} ${{TXT.days}} · ${{visibleCards}} ` +
+                `${{visibleCards === 1 ? TXT.result : TXT.results}} · ` +
+                `${{matchingDays}} ${{matchingDays === 1 ? TXT.matchingDay : TXT.matchingDays}}`;
+        }}
+    }}
     noResults.classList.toggle(
         'visible',
-        (q || activeFilter !== 'all') &&
-        visibleCards === 0 &&
-        visibleSections === 0
+        (searchingAcrossDays && visibleCards === 0) ||
+        (!dayTiles.length &&
+            (q || activeFilter !== 'all') &&
+            visibleCards === 0 && visibleSections === 0)
     );
 }}
 
@@ -6076,11 +9285,146 @@ filterButtons.forEach(btn => {{
         );
 
         applyFilters();
+        if (document.body.dataset.xwnView === 'news') {{
+            // La section choisie s'ouvre; ses categories restent fermees.
+            details.forEach(section => {{
+                if (section.style.display !== 'none') section.open = true;
+            }});
+        }}
     }});
 }});
 
 restoreActiveButton();
 applyFilters();
+
+// G2.2a : réutiliser les contrôles de date après remplacement des résultats.
+function bindDayControls() {{
+    dayTiles.forEach(tile => {{
+        tile.addEventListener('click', () => {{
+            activeDay = tile.dataset.day;
+            sessionStorage.setItem(dayStorageKey, activeDay);
+            applyFilters();
+            const panel = document.getElementById('xwnFullEvents');
+            if (panel) panel.scrollTop = 0;
+        }});
+    }});
+    // Faire défiler seulement la réglette, jamais la page entière.
+    if (activeDay && dayTiles.length) {{
+        const rail = dayPicker?.querySelector('.xwn-day-rail');
+        const chosen = dayTiles.find(tile => tile.dataset.day === activeDay);
+        if (rail && chosen) rail.scrollLeft = Math.max(0, chosen.offsetLeft - rail.offsetLeft);
+    }}
+    dayPicker?.querySelectorAll('.xwn-day-scroll').forEach(button => {{
+        button.addEventListener('click', () => {{
+            const rail = dayPicker?.querySelector('.xwn-day-rail');
+            if (rail) rail.scrollBy({{
+                left: Number(button.dataset.direction) * rail.clientWidth * .75,
+                behavior: 'smooth'
+            }});
+        }});
+    }});
+}}
+bindDayControls();
+
+// Changer uniquement la liste d'événements, sans recréer la page et ses menus.
+function refreshPeriodContent() {{
+    cards = [...document.querySelectorAll('#events .event-card')];
+    details = [...document.querySelectorAll('#events .section')];
+    dayGroups = [...document.querySelectorAll('#events .day-group')];
+    dayPicker = document.querySelector('#events .xwn-day-picker');
+    dayTiles = [...document.querySelectorAll('#events .xwn-day-tile')];
+    dayStorageKey = dayPicker ? 'xwnSelectedDay_' + dayPicker.dataset.period : '';
+    const stored = dayStorageKey ? sessionStorage.getItem(dayStorageKey) : '';
+    activeDay = dayTiles.find(tile => tile.dataset.day === stored)?.dataset.day ||
+        dayTiles[0]?.dataset.day || '';
+    noResults = document.getElementById('noResults');
+    bindDayControls();
+    applyFilters();
+    if (document.body.dataset.xwnView === 'news') {{
+        details.forEach(section => {{
+            if (section.style.display !== 'none') section.open = true;
+        }});
+    }}
+}}
+
+// Garder un emplacement neutre lorsqu'une affiche fournisseur ne charge pas.
+document.getElementById('events')?.addEventListener('error', event => {{
+    if (event.target.matches?.('.xwn-media-poster img')) event.target.remove();
+}}, true);
+
+const periodLinks = [...document.querySelectorAll('.period-tab')];
+const eventsContainer = document.getElementById('events');
+const periodSummary = document.querySelector('.hero-sub');
+let activePeriod = Number(new URL(location.href).searchParams.get('days') || '1');
+let periodRequest = 0;
+// Conserver les périodes consultées pour un retour immédiat lors du prochain clic.
+const periodCache = new Map([[activePeriod, {{
+    markup: eventsContainer.innerHTML,
+    summary: periodSummary?.textContent || ''
+}}]]);
+
+async function selectPeriod(days, updateUrl = true) {{
+    if (![1, 7, 30].includes(days)) return;
+    if (days === activePeriod) {{
+        // Annuler un chargement précédent si l'utilisateur revient au jour courant.
+        ++periodRequest;
+        periodLinks.forEach(link => link.classList.remove('is-period-loading'));
+        return;
+    }}
+    const requestId = ++periodRequest;
+    const targetUrl = new URL(location.href);
+    targetUrl.searchParams.set('days', String(days));
+    targetUrl.searchParams.set('view', 'news');
+    try {{
+        periodLinks.forEach(link => link.classList.add('is-period-loading'));
+        let content = periodCache.get(days);
+        if (!content) {{
+            const response = await fetch(targetUrl.pathname + targetUrl.search, {{
+                cache: 'no-store', headers: {{'Accept': 'text/html'}}
+            }});
+            if (!response.ok) throw new Error(String(response.status));
+            const remote = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const remoteEvents = remote.getElementById('events');
+            const remoteSummary = remote.querySelector('.hero-sub');
+            if (!remoteEvents || !remoteSummary) throw new Error('Résultats absents');
+            content = {{markup: remoteEvents.innerHTML, summary: remoteSummary.textContent}};
+            periodCache.set(days, content);
+        }}
+        if (requestId !== periodRequest) return;
+        eventsContainer.innerHTML = content.markup;
+        if (periodSummary) periodSummary.textContent = content.summary;
+        activePeriod = days;
+        periodLinks.forEach(link => {{
+            const isActive = Number(new URL(link.href).searchParams.get('days')) === days;
+            link.classList.toggle('active', isActive);
+            if (isActive) link.setAttribute('aria-current', 'page');
+            else link.removeAttribute('aria-current');
+        }});
+        if (updateUrl) history.pushState({{xwnPeriod: days}}, '', targetUrl.pathname + targetUrl.search);
+        refreshPeriodContent();
+        const full = document.getElementById('xwnFullEvents');
+        if (full) full.scrollTop = 0;
+    }} catch (err) {{
+        // Repli sur la navigation normale, sans bloquer l'utilisateur.
+        if (requestId === periodRequest) window.location.assign(targetUrl.pathname + targetUrl.search);
+    }} finally {{
+        if (requestId === periodRequest) periodLinks.forEach(link => link.classList.remove('is-period-loading'));
+    }}
+}}
+
+periodLinks.forEach(link => {{
+    link.addEventListener('click', event => {{
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        event.preventDefault();
+        const days = Number(new URL(link.href).searchParams.get('days'));
+        selectPeriod(days);
+    }});
+}});
+window.addEventListener('popstate', () => {{
+    if (document.body.dataset.xwnView !== 'news') return;
+    const days = Number(new URL(location.href).searchParams.get('days') || '1');
+    if (days !== activePeriod) selectPeriod(days, false);
+}});
 
 const settingsModal = document.getElementById('settingsModal');
 const openSettings = document.getElementById('openSettings');
@@ -6096,44 +9440,97 @@ let previousScanRunning = false;
 let scanFinishedDisplayUntil = 0;
 const PAGE_REFRESH_MS = 300000;
 
+// G2.3d : sauvegarder la vue avant un rechargement automatique ou apres scan.
+// La sauvegarde est consommee une seule fois : une visite normale garde les
+// categories fermees par defaut.
+const XWN_RELOAD_STATE_KEY = 'xwnNewsReloadState';
+
+function xwnMediaCategoryKey(group) {{
+    const day = group.closest('.history-day')?.dataset.day || 'today';
+    const label = group.querySelector('.xwn-media-category-heading h3')?.textContent?.trim() || '';
+    return day + '::' + (group.dataset.contentKind || '') + '::' + label;
+}}
+
+function reloadPreservingNewsState() {{
+    try {{
+        if (document.body.dataset.xwnView === 'news') {{
+            const openCategories = [...document.querySelectorAll('#events .xwn-media-category[open]')]
+                .filter(group => !group.hidden &&
+                    (!dayTiles.length || group.closest('.history-day')?.dataset.day === activeDay))
+                .map(xwnMediaCategoryKey);
+            sessionStorage.setItem(XWN_RELOAD_STATE_KEY, JSON.stringify({{
+                path: location.pathname + location.search,
+                savedAt: Date.now(),
+                openCategories: openCategories,
+                scrollTop: document.getElementById('xwnFullEvents')?.scrollTop || 0,
+                dayRailScrollLeft: dayPicker?.querySelector('.xwn-day-rail')?.scrollLeft || 0
+            }}));
+        }} else {{
+            sessionStorage.removeItem(XWN_RELOAD_STATE_KEY);
+        }}
+    }} catch (_) {{
+        // Le stockage navigateur est facultatif : le rafraichissement continue.
+    }}
+    location.reload();
+}}
+
+window.addEventListener('DOMContentLoaded', () => {{
+    let state;
+    try {{
+        const raw = sessionStorage.getItem(XWN_RELOAD_STATE_KEY);
+        sessionStorage.removeItem(XWN_RELOAD_STATE_KEY);
+        if (!raw) return;
+        state = JSON.parse(raw);
+    }} catch (_) {{ return; }}
+    if (document.body.dataset.xwnView !== 'news' ||
+        state.path !== location.pathname + location.search ||
+        Date.now() - state.savedAt > 120000 || !Array.isArray(state.openCategories)) return;
+
+    const opened = new Set(state.openCategories);
+    document.querySelectorAll('#events .xwn-media-category').forEach(group => {{
+        if (!group.hidden && opened.has(xwnMediaCategoryKey(group))) group.open = true;
+    }});
+    // Restaurer la position apres le recalcul de la hauteur des categories.
+    requestAnimationFrame(() => {{
+        requestAnimationFrame(() => {{
+            const full = document.getElementById('xwnFullEvents');
+            if (full) full.scrollTop = Number(state.scrollTop) || 0;
+            const rail = dayPicker?.querySelector('.xwn-day-rail');
+            if (rail) rail.scrollLeft = Number(state.dayRailScrollLeft) || 0;
+        }});
+    }});
+}});
+
 function schedulePageRefresh() {{
     if (pageRefreshTimer) clearTimeout(pageRefreshTimer);
-    pageRefreshTimer = setTimeout(() => {{
-        // Ne jamais recharger la page pendant que les paramètres sont ouverts.
-        if (settingsModal && settingsModal.classList.contains('open')) {{
-            schedulePageRefresh();
-            return;
-        }}
-        location.reload();
-    }}, PAGE_REFRESH_MS);
+    pageRefreshTimer = null;
+    // Les paramètres sont une page à part entière : ne jamais interrompre le formulaire.
+    if (document.body.dataset.xwnView === 'settings') return;
+    pageRefreshTimer = setTimeout(reloadPreservingNewsState, PAGE_REFRESH_MS);
 }}
 
-function setSettingsOpen(open) {{
-    if (!settingsModal) return;
-    settingsModal.classList.toggle('open', open);
-    settingsModal.setAttribute('aria-hidden', open ? 'false' : 'true');
-    document.body.style.overflow = open ? 'hidden' : '';
-
-    if (open) {{
-        // Stoppe le compte à rebours de rafraîchissement pendant les réglages.
-        if (pageRefreshTimer) {{
-            clearTimeout(pageRefreshTimer);
-            pageRefreshTimer = null;
-        }}
+// La navigation ne modifie pas les paramètres. Elle suspend simplement le reload.
+window.xwnOnSettingsViewChange = (isOpen) => {{
+    if (isOpen) {{
+        if (pageRefreshTimer) clearTimeout(pageRefreshTimer);
+        pageRefreshTimer = null;
+    }} else if (refreshAfterScanPending) {{
+        refreshAfterScanPending = false;
+        reloadPreservingNewsState();
     }} else {{
-        if (refreshAfterScanPending) {{
-            location.reload();
-            return;
-        }}
-        // Repart sur 5 minutes complètes après fermeture des paramètres.
         schedulePageRefresh();
     }}
+}};
+
+// Compatibilité des anciens boutons Fermer / Annuler : retour à la vue précédente.
+function setSettingsOpen(open) {{
+    if (open) window.xwnSwitchView?.('settings');
+    else window.xwnLeaveSettings?.();
 }}
-if (openSettings) openSettings.addEventListener('click', () => setSettingsOpen(true));
 if (closeSettings) closeSettings.addEventListener('click', () => setSettingsOpen(false));
-if (cancelSettings) cancelSettings.addEventListener('click', () => setSettingsOpen(false));
-if (settingsModal) settingsModal.addEventListener('click', (e) => {{
-    if (e.target === settingsModal) setSettingsOpen(false);
+if (cancelSettings) cancelSettings.addEventListener('click', () => {{
+    document.getElementById('settingsForm')?.reset();
+    setSettingsOpen(false);
 }});
 
 schedulePageRefresh();
@@ -6312,7 +9709,7 @@ if (scanJustFinished) {{
                 refreshAfterScanPending = true;
             }} else {{
                 setTimeout(() => {{
-                    location.reload();
+                    reloadPreservingNewsState();
                 }}, 3000);
                 return;
             }}
@@ -6575,6 +9972,11 @@ document.querySelectorAll('.baseline-reset-btn').forEach(btn => {{
         daysInput.name = 'return_days';
         daysInput.value = {days};
         form.appendChild(daysInput);
+        const returnView = document.createElement('input');
+        returnView.type = 'hidden';
+        returnView.name = 'return_view';
+        returnView.value = 'settings';
+        form.appendChild(returnView);
         document.body.appendChild(form);
         form.submit();
     }});
@@ -6595,6 +9997,188 @@ document.querySelectorAll('.mini-select').forEach(btn => {{
         }});
     }});
 }});
+
+/* G2.5 - Survol de l'affiche seulement, cache SQLite côté serveur. */
+(() => {{
+    const popup = document.getElementById('xwnSynopsisPopup');
+    if (!popup) return;
+    const memo = new Map();
+    let timer = null;
+    let chosen = null;
+    let touchPinned = false;
+
+    function closePopup() {{
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        chosen = null;
+        touchPinned = false;
+        popup.hidden = true;
+    }}
+    function positionPopup(poster) {{
+        if (!poster || !poster.isConnected) return;
+        const box = poster.getBoundingClientRect();
+        const width = Math.min(390, window.innerWidth - 24);
+        const popupHeight = popup.getBoundingClientRect().height;
+        const rightSide = box.right + 12;
+        const leftSide = box.left - width - 12;
+        const left = rightSide + width <= window.innerWidth - 12
+            ? rightSide : (leftSide >= 12 ? leftSide : 12);
+        const top = Math.max(12, Math.min(box.top, window.innerHeight - popupHeight - 12));
+        popup.style.left = `${{left}}px`;
+        popup.style.top = `${{top}}px`;
+    }}
+    function display(poster, text, source) {{
+        if (chosen !== poster) return;
+        popup.replaceChildren();
+        const title = document.createElement('strong');
+        title.textContent =
+            poster.closest('.xwn-media-card')?.querySelector('.event-title')?.textContent
+            || poster.closest('.xwn-recent-row')?.querySelector('.xwn-recent-name')?.textContent
+            || '';
+        const message = document.createElement('p');
+        message.textContent = text;
+        popup.append(title, message);
+        if (source) {{
+            const foot = document.createElement('div');
+            foot.className = 'xwn-synopsis-source';
+            foot.textContent = source;
+            popup.append(foot);
+        }}
+        popup.hidden = false;
+        positionPopup(poster);
+    }}
+    async function showPoster(poster) {{
+        if (chosen !== poster || !poster.isConnected) return;
+        const kind = poster.dataset.synopsisKind;
+        const item = poster.dataset.synopsisId;
+        const key = `${{kind}}:${{item}}:${{UI_LANG}}`;
+        if (!memo.has(key)) {{
+            const url = `/api/tmdb/overview?${{new URLSearchParams({{kind, item_id:item, lang:UI_LANG}})}}`;
+            memo.set(key, fetch(url, {{headers:{{Accept:'application/json'}}}})
+                .then(r => r.ok ? r.json() : {{ok:false,status:'unavailable'}})
+                .catch(() => ({{ok:false,status:'unavailable'}})));
+        }}
+        display(poster, UI_LANG === 'fr' ? 'Recherche du synopsis…' : 'Loading synopsis…', '');
+        const data = await memo.get(key);
+        if (chosen !== poster || !poster.isConnected) return;
+        let msg = '';
+        if (data.status === 'found') msg = data.synopsis;
+        else if (data.status === 'unconfigured') msg = UI_LANG === 'fr' ? 'TMDB non configuré : ajoutez le jeton API dans .env.dev.' : 'TMDB is not configured: add the API token to .env.dev.';
+        else if (data.status === 'unavailable') msg = UI_LANG === 'fr' ? 'Service TMDB momentanément indisponible.' : 'TMDB is temporarily unavailable.';
+        else msg = UI_LANG === 'fr' ? 'Aucun synopsis fiable disponible pour ce titre.' : 'No reliable synopsis available for this title.';
+        display(poster, msg, data.status === 'found' ? `Source : TMDB${{data.synopsis_language === 'en-US' && UI_LANG === 'fr' ? ' (anglais)' : ''}}` : '');
+    }}
+    function validPoster(element) {{
+        const view = document.body.dataset.xwnView;
+        if (view === 'news') return element?.closest?.('.xwn-media-poster[data-synopsis-id]') || null;
+        if (view === 'dashboard') return element?.closest?.('.xwn-poster-placeholder[data-synopsis-id]') || null;
+        return null;
+    }}
+    document.addEventListener('mouseover', ev => {{
+        if (touchPinned) return;
+        const poster = validPoster(ev.target);
+        if (!poster || poster.contains(ev.relatedTarget)) return;
+        closePopup();
+        chosen = poster;
+        timer = setTimeout(() => showPoster(poster), 420);
+    }});
+    document.addEventListener('mouseout', ev => {{
+        const poster = validPoster(ev.target);
+        if (poster && chosen === poster && !poster.contains(ev.relatedTarget) && !touchPinned) closePopup();
+    }});
+    document.addEventListener('focusin', ev => {{
+        const poster = validPoster(ev.target);
+        if (!poster) return;
+        closePopup(); chosen = poster; timer = setTimeout(() => showPoster(poster), 300);
+    }});
+    document.addEventListener('focusout', ev => {{
+        if (validPoster(ev.target) === chosen) closePopup();
+    }});
+    document.addEventListener('click', ev => {{
+        const poster = validPoster(ev.target);
+        if (!poster) {{ if (touchPinned) closePopup(); return; }}
+        // Le clic permet une consultation sans survol (écrans tactiles).
+        if (touchPinned && chosen === poster) {{ closePopup(); return; }}
+        closePopup(); touchPinned = true; chosen = poster; showPoster(poster);
+    }});
+    document.addEventListener('keydown', ev => {{
+        if (ev.key === 'Escape') closePopup();
+        if ((ev.key === 'Enter' || ev.key === ' ') && validPoster(ev.target)) {{
+            ev.preventDefault();
+            validPoster(ev.target).click();
+        }}
+    }});
+    window.addEventListener('scroll', () => {{ if (!touchPinned) closePopup(); }}, true);
+}})();
+
+/* G2.5b : secours TMDb seulement pour les affiches Xtream manquantes/illisibles. */
+(() => {{
+    const selector = '.xwn-media-poster[data-synopsis-id], .xwn-poster-placeholder[data-synopsis-id]';
+    const attached = new WeakSet();
+    const requests = new Map();
+    const observer = 'IntersectionObserver' in window
+        ? new IntersectionObserver(entries => {{
+            entries.forEach(entry => {{
+                if (!entry.isIntersecting) return;
+                observer.unobserve(entry.target);
+                tryVisiblePoster(entry.target);
+            }});
+        }}, {{rootMargin:'160px'}}) : null;
+
+    function fallbackPoster(poster) {{
+        if (!poster.isConnected || poster.dataset.tmdbPosterTried === '1') return;
+        const kind = poster.dataset.synopsisKind;
+        const item = poster.dataset.synopsisId;
+        if (!kind || !item) return;
+        poster.dataset.tmdbPosterTried = '1';
+        const key = `${{kind}}:${{item}}:${{UI_LANG}}`;
+        if (!requests.has(key)) {{
+            const query = new URLSearchParams({{kind,item_id:item,lang:UI_LANG}});
+            requests.set(key, fetch(`/api/tmdb/poster?${{query}}`, {{headers:{{Accept:'application/json'}}}})
+                .then(r => r.ok ? r.json() : {{status:'unavailable'}})
+                .catch(() => ({{status:'unavailable'}})));
+        }}
+        requests.get(key).then(data => {{
+            if (!poster.isConnected || data.status !== 'found' || !data.poster_url) return;
+            const replacement = new Image();
+            replacement.alt = '';
+            replacement.loading = 'eager';
+            replacement.decoding = 'async';
+            replacement.referrerPolicy = 'no-referrer';
+            replacement.addEventListener('load', () => {{
+                if (!poster.isConnected) return;
+                poster.replaceChildren(replacement);
+                poster.dataset.tmdbPosterSource = 'tmdb';
+            }}, {{once:true}});
+            replacement.src = data.poster_url;
+        }});
+    }}
+
+    function tryVisiblePoster(poster) {{
+        const image = poster.querySelector('img');
+        if (!image || (image.complete && !image.naturalWidth)) fallbackPoster(poster);
+        // Si l'image du fournisseur est encore en cours de chargement,
+        // son écouteur error déclenchera le secours si nécessaire.
+    }}
+
+    function scanPosters() {{
+        document.querySelectorAll(selector).forEach(poster => {{
+            if (attached.has(poster)) return;
+            attached.add(poster);
+            const image = poster.querySelector('img');
+            if (image) image.addEventListener('error', () => fallbackPoster(poster), {{once:true}});
+            if (observer) observer.observe(poster);
+            else tryVisiblePoster(poster);
+        }});
+    }}
+
+    scanPosters();
+    const content = document.querySelector('.xwn-layout');
+    if (content) {{
+        const changes = new MutationObserver(scanPosters);
+        changes.observe(content, {{childList:true,subtree:true}});
+    }}
+}})();
 </script>
 </body>
 </html>"""
@@ -6622,6 +10206,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/tmdb/poster":
+            query = parse_qs(parsed.query)
+            kind = safe_text(query.get("kind", [""])[0])
+            item_id = safe_text(query.get("item_id", [""])[0])
+            lang = safe_text(query.get("lang", ["fr"])[0])
+            result = tmdb_poster_for_item(kind,item_id,lang)
+            payload = json.dumps(result,ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if parsed.path == "/api/tmdb/overview":
+            query = parse_qs(parsed.query)
+            kind = safe_text(query.get("kind", [""])[0])
+            item_id = safe_text(query.get("item_id", [""])[0])
+            lang = safe_text(query.get("lang", ["fr"])[0])
+            result = tmdb_synopsis_for_item(kind, item_id, lang)
+            payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
             return
 
         if parsed.path == "/api/scan/status":
@@ -6694,7 +10308,10 @@ class Handler(BaseHTTPRequestHandler):
             if days not in (1, 7, 30):
                 days = 1
             self.send_response(303)
-            self.send_header("Location", f"/?days={days}")
+            view = safe_text(form.get("return_view", ["dashboard"])[0]).strip()
+            if view not in ("dashboard", "news", "settings"):
+                view = "dashboard"
+            self.send_header("Location", f"/?days={days}&view={view}")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
@@ -6794,8 +10411,11 @@ class Handler(BaseHTTPRequestHandler):
             days = 1
         if days not in (1, 7, 30):
             days = 1
+        view = safe_text(form.get("return_view", ["dashboard"])[0]).strip()
+        if view not in ("dashboard", "news", "settings"):
+            view = "dashboard"
         self.send_response(303)
-        self.send_header("Location", f"/?days={days}")
+        self.send_header("Location", f"/?days={days}&view={view}")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
