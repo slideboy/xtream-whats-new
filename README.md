@@ -8,19 +8,34 @@ Xtream What's New is a lightweight Docker application that monitors an Xtream-co
 
 - 🎬 Detects new movies, series and episodes, plus catalogue removals and other changes.
 - 🌍 Filters monitoring by country and provider categories.
-- 🌓 Light and dark themes with the preferred theme remembered by the browser.
+- 🎨 Redesigned steel-blue interface with Dashboard, What’s New and Settings pages.
 - 📧 Configurable email digests for movies, series, episodes, categories and removals.
 - ⚠️ Immediate email alerts for scan and backup failures.
 - 🔄 Configurable automatic scans directly from the web interface.
 - 💾 Integrated scheduled SQLite backups with configurable retention.
-- 🔎 Searchable history with Today, 7-day and 30-day views.
+- 🔎 Searchable history across the selected period, with Today, 7-day and 30-day views.
+- 🎞️ Poster artwork and metadata enrichment via TMDb when available.
 - 🧹 Cleans provider language prefixes such as `|FR|` from displayed titles without altering the stored provider data.
 - 🐳 Designed for simple self-hosting with Docker Compose and GHCR images.
 
-![Xtream What's New dashboard](docs/images/dashboard.png)
+Screenshots of the redesigned interface will be added after capture from the validated development version. The previous screenshot is no longer representative.
 
 
 It does **not** play or proxy streams. It monitors catalogue metadata exposed by the provider API.
+
+## Screenshots
+
+### Dashboard
+![Dashboard](docs/images/dashboard.png)
+
+### What's new
+![What's new](docs/images/whats-new.png)
+
+### Settings — countries and categories
+![Countries and categories](docs/images/settings-categories.png)
+
+### Settings — backups and notifications
+![Backups and notifications](docs/images/settings-notifications.png)
 
 ## Features
 
@@ -35,6 +50,8 @@ It does **not** play or proxy streams. It monitors catalogue metadata exposed by
 - Built-in SQLite backups with scheduling, rotation and manual backup.
 - SMTP email notifications, immediate or periodic digest.
 - French and English interface and email output.
+- Three-page interface: Dashboard (overview and recent additions), What’s New (period filters and search), and Settings (monitoring and notification configuration).
+- TMDb metadata enrichment and poster display when available; provider catalogue data remains the monitoring source.
 - Provider and SMTP credentials kept outside SQLite.
 
 ## Quick install — Dockhand / Portainer / Compose stack

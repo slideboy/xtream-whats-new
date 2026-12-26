@@ -8,19 +8,34 @@ Xtream What's New est une application Docker légère qui surveille un catalogue
 
 - 🎬 Détecte les nouveaux films, séries et épisodes, ainsi que les suppressions du catalogue et autres changements.
 - 🌍 Filtre la surveillance par pays et par catégories fournisseur.
-- 🌓 Thèmes clair et sombre avec mémorisation du choix dans le navigateur.
+- 🎨 Nouvelle interface bleu acier avec trois pages : Tableau de bord, Nouveautés et Paramètres.
 - 📧 Récapitulatifs email configurables pour les films, séries, épisodes, catégories et suppressions.
 - ⚠️ Alertes email immédiates en cas d'échec de scan ou de sauvegarde.
 - 🔄 Fréquence des scans automatiques configurable directement depuis l'interface web.
 - 💾 Sauvegardes SQLite planifiées intégrées avec rétention configurable.
-- 🔎 Historique consultable et recherchable sur Aujourd'hui, 7 jours ou 30 jours.
+- 🔎 Recherche sur toute la période sélectionnée : Aujourd’hui, 7 jours ou 30 jours.
+- 🎞️ Affiches et enrichissement des informations via TMDb lorsque disponibles.
 - 🧹 Nettoie à l'affichage les préfixes fournisseur tels que `|FR|` sans modifier les données originales stockées.
 - 🐳 Conçu pour un auto-hébergement simple avec Docker Compose et les images GHCR.
 
-![Tableau de bord Xtream What's New](docs/images/dashboard.png)
+Les captures de la nouvelle interface seront ajoutées après leur réalisation sur la version de développement validée. L’ancienne capture n’est plus représentative.
 
 
 Elle ne lit ni ne retransmet les flux : elle surveille uniquement les métadonnées du catalogue exposées par l'API du fournisseur.
+
+## Captures d'écran
+
+### Tableau de bord
+![Tableau de bord](docs/images/dashboard.png)
+
+### Nouveautés
+![Nouveautés](docs/images/whats-new.png)
+
+### Paramètres — pays et catégories
+![Pays et catégories](docs/images/settings-categories.png)
+
+### Paramètres — sauvegardes et notifications
+![Sauvegardes et notifications](docs/images/settings-notifications.png)
 
 ## Fonctionnalités
 
@@ -35,6 +50,8 @@ Elle ne lit ni ne retransmet les flux : elle surveille uniquement les métadonn�
 - Sauvegardes SQLite intégrées avec planification, rotation et sauvegarde manuelle.
 - Notifications email SMTP immédiates ou regroupées en récapitulatifs périodiques.
 - Interface et emails en français ou en anglais.
+- Interface en trois pages : Tableau de bord (vue d’ensemble et ajouts récents), Nouveautés (périodes, filtres et recherche) et Paramètres (surveillance et notifications).
+- Enrichissement des métadonnées et affichage des affiches via TMDb lorsqu’ils sont disponibles ; les données du fournisseur restent la source du suivi.
 - Identifiants fournisseur et SMTP conservés hors de SQLite.
 
 ## Installation rapide — Dockhand / Portainer / stack Compose
