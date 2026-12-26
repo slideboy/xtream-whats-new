@@ -18,8 +18,6 @@ Xtream What's New est une application Docker légère qui surveille un catalogue
 - 🧹 Nettoie à l'affichage les préfixes fournisseur tels que `|FR|` sans modifier les données originales stockées.
 - 🐳 Conçu pour un auto-hébergement simple avec Docker Compose et les images GHCR.
 
-Les captures de la nouvelle interface seront ajoutées après leur réalisation sur la version de développement validée. L’ancienne capture n’est plus représentative.
-
 
 Elle ne lit ni ne retransmet les flux : elle surveille uniquement les métadonnées du catalogue exposées par l'API du fournisseur.
 

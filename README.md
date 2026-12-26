@@ -18,8 +18,6 @@ Xtream What's New is a lightweight Docker application that monitors an Xtream-co
 - 🧹 Cleans provider language prefixes such as `|FR|` from displayed titles without altering the stored provider data.
 - 🐳 Designed for simple self-hosting with Docker Compose and GHCR images.
 
-Screenshots of the redesigned interface will be added after capture from the validated development version. The previous screenshot is no longer representative.
-
 
 It does **not** play or proxy streams. It monitors catalogue metadata exposed by the provider API.
 
