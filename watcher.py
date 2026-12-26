@@ -880,7 +880,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_categories_kind ON categories(kind);
         """)
 
-        # G2.5b : colonnes additives dans le cache TMDb existant.
+        # colonnes additives dans le cache TMDb existant.
         ensure_column(c, "tmdb_synopsis_cache", "poster_path", "TEXT NOT NULL DEFAULT ''")
         ensure_column(c, "tmdb_synopsis_cache", "poster_checked", "INTEGER NOT NULL DEFAULT 0")
 
@@ -2989,7 +2989,7 @@ def save_category_settings(conn, form):
 
 
 
-# G1.4b.1 - Normalisation multi-fournisseurs des affiches
+# Normalisation multi-fournisseurs des affiches
 def poster_url_from_item(item, kind="movie"):
     """Extrait une URL facultative sans effectuer de requête réseau."""
     if not isinstance(item, dict):
@@ -3853,7 +3853,7 @@ def sync_once():
                         ))
 
 
-                # G1.4b.2 - Stockage des affiches pendant le scan
+                # Stockage des affiches pendant le scan
                 # Aucune requête réseau ni écriture si l'URL est inchangée.
                 if movie_poster_updates:
                     conn.executemany(
@@ -3992,7 +3992,7 @@ def fmt_dt_short(value):
         return safe_text(value)
 
 
-# G2.5 : TMDb, uniquement à la demande depuis les affiches des nouveautés.
+# TMDb, uniquement à la demande depuis les affiches des nouveautés.
 # Identifiants/API dans .env.dev (TMDB_API_READ_ACCESS_TOKEN), jamais dans SQLite.
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 TMDB_CACHE_DAYS = 150       # Durée limitée : ne pas conserver les données indéfiniment.
@@ -5451,33 +5451,6 @@ h1 {{
     letter-spacing: -.035em;
 }}
 
-.app-title {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-}}
-.app-logo {{
-    width: clamp(36px, 5vw, 42px);
-    height: clamp(36px, 5vw, 42px);
-    display: block;
-    flex: 0 0 auto;
-    border-radius: 11px;
-    box-shadow: 0 5px 16px rgba(0,0,0,.25);
-}}
-.version-badge {{
-    display: inline-flex;
-    vertical-align: middle;
-    margin-left: 8px;
-    padding: 3px 7px;
-    border: 1px solid var(--line);
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 11px;
-    font-weight: 800;
-    letter-spacing: .02em;
-}}
 .toast-stack {{
     position:fixed;
     top:18px;
@@ -5522,8 +5495,7 @@ h1 {{
     font-size: 13px;
 }}
 .status-pill,
-.language-switch,
-.theme-switch {{
+.language-switch {{
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -5623,25 +5595,13 @@ h1 {{
     align-items:center;
     gap:9px;
 }}
-.toolbar-actions {{
-    display:grid;
-    grid-template-columns:repeat(2,max-content);
-    align-items:center;
-    gap:7px;
-    flex:0 0 auto;
-}}
-.toolbar-actions .scan-now-btn,
-.toolbar-actions .backup-now-btn {{
-    padding:10px 13px;
-    border-radius:10px;
-}}
 .periods, .filters {{
     display: flex;
     gap: 7px;
     flex-wrap: wrap;
 }}
 .filters {{ width:100%; }}
-.period-tab, .filter-btn, .refresh-btn {{
+.period-tab, .filter-btn {{
     border: 1px solid var(--line);
     background: var(--panel);
     color: var(--text);
@@ -5668,9 +5628,6 @@ h1 {{
 .search:focus {{
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
-}}
-.refresh-btn {{
-    margin-left: 0;
 }}
 .stats {{
     display: grid;
@@ -5744,23 +5701,6 @@ h1 {{
 }}
 .section-body {{
     padding: 0 10px 10px;
-}}
-.day-divider {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    color: var(--muted);
-    font-size: 11px;
-    font-weight: 800;
-    text-transform: uppercase;
-    letter-spacing: .07em;
-    padding: 12px 5px 7px;
-}}
-.day-divider::after {{
-    content: "";
-    height: 1px;
-    background: var(--line);
-    flex: 1;
 }}
 .day-group {{
     border: 1px solid var(--hairline);
@@ -5989,7 +5929,6 @@ code {{
     .toolbar {{ position: static; }}
     .toolbar-main {{ flex-wrap:wrap; }}
     .periods {{ order:1; }}
-    .toolbar-actions {{ order:2; margin-left:auto; }}
     .search {{ order:3; flex-basis:100%; width:100%; }}
     .hero-actions {{ justify-content:flex-start; }}
     .system {{ grid-template-columns: 1fr; }}
@@ -6002,19 +5941,6 @@ code {{
 
 
 /* --- Paramètres Pays / Catégories --- */
-.settings-btn, .refresh-btn {{
-    border:1px solid var(--modal-border);
-    background:var(--button-bg);
-    color:var(--button-text);
-    border-radius:10px;
-    padding:10px 13px;
-    cursor:pointer;
-    font-weight:700;
-    font-size:13px;
-}}
-.settings-btn:hover, .refresh-btn:hover {{
-    background:var(--button-hover);
-}}
 .modal {{ position:fixed; inset:0; background:var(--overlay); display:none; align-items:center; justify-content:center; padding:20px; z-index:9999; }}
 .modal.open {{ display:flex; }}
 .modal-card {{ width:min(1120px,96vw); max-height:92vh; overflow:hidden; background:var(--settings-bg); border:1px solid var(--modal-border); border-radius:18px; box-shadow:var(--modal-shadow); display:flex; flex-direction:column; }}
@@ -6092,8 +6018,6 @@ code {{
 .backup-settings {{ padding:16px 20px; border-top:1px solid var(--settings-line); background:var(--settings-section-2); }}
 .backup-settings-head {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; flex-wrap:wrap; }}
 .backup-settings-head h3 {{ margin:2px 0 0; font-size:17px; }}
-.backup-now-btn {{ border:1px solid var(--good-border); background:var(--good-panel); color:var(--good-text); border-radius:9px; padding:8px 11px; font-weight:750; cursor:pointer; }}
-.backup-now-btn:hover {{ background:var(--good-hover); }}
 .backup-grid {{ display:grid; grid-template-columns:1.4fr 1fr .8fr 1fr; gap:10px; align-items:end; }}
 .backup-grid label {{ display:flex; flex-direction:column; gap:6px; color:var(--label); font-size:12px; }}
 .backup-grid select,.backup-grid input[type="time"],.backup-grid input[type="number"] {{ width:100%; border:1px solid var(--control-border); background:var(--input-bg); color:var(--strong-text); border-radius:9px; padding:9px 10px; }}
@@ -6127,140 +6051,7 @@ code {{
   .scan-grid {{ grid-template-columns:1fr; }}
   .email-grid {{ grid-template-columns:1fr; }}
 }}
-.theme-switch {{
-    cursor: pointer;
-}}
-
-.theme-switch:hover {{
-    border-color: var(--accent);
-    background: var(--accent-soft);
-}}
-
-:root[data-theme="light"] {{
-    color-scheme: light;
-
-    --bg: #eef2f7;
-    --bg-glow: rgba(111,80,232,.08);
-    --panel: #ffffff;
-    --panel-2: #f6f8fb;
-
-    --line: #d6dee9;
-    --line-strong: #c7d2df;
-    --line-medium: #d2dae5;
-    --modal-border: #cbd5e1;
-    --settings-line: #d9e1eb;
-    --control-border: #cbd5e1;
-    --control-border-soft: #d6dee9;
-    --category-border: #d7e0ea;
-    --country-enable-border: #d7e0ea;
-    --country-enable-bg: #ffffff;
-    --category-head-bg: #f6f8fb;
-    --mini-border: #cbd5e1;
-    --mini-bg: #ffffff;
-    --category-hover-bg: #eef3f9;
-
-    --text: #172033;
-    --text-soft: #44536a;
-    --text-bright: #172033;
-    --strong-text: #172033;
-    --muted: #68758a;
-    --muted-2: #718096;
-    --muted-3: #718096;
-    --label: #64748b;
-
-    --accent: #6f50e8;
-    --accent-soft: rgba(111,80,232,.10);
-
-    --good: #16845f;
-    --good-soft: rgba(22,132,95,.10);
-    --good-border: #8dcbb2;
-    --good-border-strong: #72b99d;
-    --good-panel: #eef9f4;
-    --good-panel-muted: #eef9f4;
-    --good-panel-active: #e1f5eb;
-    --good-text: #176a4c;
-    --good-text-soft: #176a4c;
-    --good-text-strong: #115b41;
-    --good-hover: #d9f2e6;
-
-    --warn: #ad6812;
-    --warn-soft: rgba(173,104,18,.10);
-    --warn-border: rgba(173,104,18,.28);
-    --warn-text: #8c5a0b;
-
-    --danger: #c13c4a;
-    --danger-soft: rgba(193,60,74,.10);
-    --danger-border: #e6a8ae;
-    --danger-panel: #fff1f2;
-    --danger-text: #a62f3b;
-
-    --hero-bg: linear-gradient(180deg, #ffffff 0%, #f5f7fb 100%);
-    --toolbar-bg: linear-gradient(180deg, #ffffff 0%, #f7f9fc 100%);
-    --card-bg: linear-gradient(180deg, #ffffff 0%, #f7f9fc 100%);
-    --section-bg: linear-gradient(180deg, #ffffff 0%, #f7f9fc 100%);
-
-    --glass-bg: rgba(255,255,255,.72);
-    --day-bg: rgba(15,23,42,.018);
-    --hover-bg-strong: rgba(15,23,42,.05);
-    --code-bg: #eef2f7;
-    --hairline: rgba(15,23,42,.08);
-    --hairline-strong: rgba(15,23,42,.10);
-
-    --shadow-card: 0 12px 32px rgba(15,23,42,.08);
-    --shadow-stat: 0 12px 30px rgba(15,23,42,.08);
-    --shadow-strong: 0 16px 42px rgba(15,23,42,.10);
-    --shadow-inset: inset 0 1px 0 rgba(255,255,255,.82);
-    --shadow-inset-soft: inset 0 1px 0 rgba(255,255,255,.72);
-    --toast-shadow: 0 12px 35px rgba(15,23,42,.14);
-    --modal-shadow: 0 24px 80px rgba(15,23,42,.18);
-
-    --overlay: rgba(15,23,42,.28);
-    --settings-bg: #ffffff;
-    --settings-alt: #f6f8fb;
-    --settings-section: #f7f9fc;
-    --settings-section-2: #f8fafc;
-    --settings-section-3: #f8fafc;
-
-    --button-bg: #ffffff;
-    --button-hover: #f1f5f9;
-    --button-text: #172033;
-    --secondary-bg: #ffffff;
-    --secondary-text: #172033;
-    --input-bg: #ffffff;
-    --toggle-text: #172033;
-    --active-tab-bg: #ece8ff;
-    --active-tab-text: #4d38c8;
-
-    --baseline-warning-border: #efb4ba;
-    --baseline-warning-bg: #fff1f2;
-    --baseline-warning-text: #a62f3b;
-    --baseline-reset-border: #e0ba7c;
-    --baseline-reset-bg: #fff8e8;
-    --baseline-reset-text: #8a5a10;
-    --baseline-reset-hover: #fff1cf;
-
-    --primary-border: #6f50e8;
-    --primary-bg: #6f50e8;
-    --primary-text: #ffffff;
-
-    --info-border: #9fc0ef;
-    --info-bg: #e8f1ff;
-    --info-text: #204a87;
-    --info-hover: #dceaff;
-
-    --email-test-border: #b5c4dd;
-    --email-test-bg: #eef3fb;
-    --email-test-text: #334e75;
-    --email-test-hover: #e2eaf6;
-
-    --country-tab-text: #5f6f86;
-    --mini-text: #44536a;
-    --info-strong: #44536a;
-    --email-events-text: #44536a;
-}}
-
-
-/* G1.1b — Structure à navigation latérale */
+/* Structure à navigation latérale */
 .wrap {{
     width: calc(100% - 28px);
     max-width: 1920px;
@@ -6413,9 +6204,6 @@ code {{
 .xwn-bl {{ bottom: 8px; left: 9px; }}
 .xwn-br {{ bottom: 8px; right: 9px; }}
 
-html[data-theme="light"] .xwn-main {{
-    background: linear-gradient(145deg, #e1eaf2, #cbdbe8);
-}}
 @media (max-width: 1100px) {{
     .xwn-layout {{
         grid-template-columns: 205px minmax(0, 1fr);
@@ -6443,7 +6231,7 @@ html[data-theme="light"] .xwn-main {{
 }}
 
 
-/* G1.1c — Cadre metallique commun */
+/* Cadre metallique commun */
 
 .xwn-layout {{
     position: relative;
@@ -6585,7 +6373,7 @@ html[data-theme="light"] .xwn-main {{
 }}
 
 
-/* G1.1d — Ajustements de finition */
+/* Ajustements de finition */
 
 .xwn-layout {{
     overflow: hidden;
@@ -6636,7 +6424,7 @@ html[data-theme="light"] .xwn-main {{
 }}
 
 
-/* G1.1e - Typographie technique */
+/* Typographie technique */
 
 /* Police principale */
 body {{
@@ -6725,7 +6513,7 @@ button, input, select {{
 }}
 
 
-/* G1.1f - Raccords du cadre */
+/* Raccords du cadre */
 
 /* Cadre exterieur continu */
 .xwn-layout {{
@@ -6777,7 +6565,7 @@ button, input, select {{
 }}
 
 
-/* G1.2a - Vue generale */
+/* Vue generale */
 
 /* L'en-tete devient une zone ouverte */
 .xwn-main .hero {{
@@ -6888,7 +6676,7 @@ button, input, select {{
 }}
 
 
-/* G1.2b - Compteurs interactifs */
+/* Compteurs interactifs */
 
 .xwn-stats-heading {{
     display: flex;
@@ -6962,7 +6750,7 @@ button, input, select {{
 }}
 
 
-/* G1.2c - Apercu des derniers ajouts */
+/* Apercu des derniers ajouts */
 
 .xwn-home-content {{
     display: grid;
@@ -7149,7 +6937,7 @@ button, input, select {{
 }}
 
 
-/* G1.3a - Navigation des vues */
+/* Navigation des vues */
 
 body[data-xwn-view="dashboard"] .xwn-main .toolbar,
 body[data-xwn-view="dashboard"] .xwn-full-events {{
@@ -7178,7 +6966,7 @@ body[data-xwn-view="news"] .xwn-full-events #events {{
 }}
 
 
-/* G1.3c - Catalogue et etat regroupes */
+/* Catalogue et etat regroupes */
 
 /* L'ancien emplacement disparaît après déplacement réussi. */
 .xwn-main > .system.xwn-system-relocated {{
@@ -7212,7 +7000,7 @@ body[data-xwn-view="news"] .xwn-full-events #events {{
 }}
 
 
-/* G1.3d.1 - Lisibilite et statuts */
+/* Lisibilite et statuts */
 
 /* Texte des changements : contraste renforce */
 .xwn-main .hero-sub {{
@@ -7258,14 +7046,13 @@ body[data-xwn-view="news"] .xwn-full-events #events {{
     gap: 12px;
 }}
 
-/* Le choix de langue et le theme restent des commandes */
-.xwn-main .hero-actions .language-switch,
-.xwn-main .hero-actions .theme-switch {{
+/* Le choix de langue reste une commande */
+.xwn-main .hero-actions .language-switch {{
     cursor: pointer;
 }}
 
 
-/* G1.3d.2 - Contraste et hauteur */
+/* Contraste et hauteur */
 
 /* Blanc franc pour les informations essentielles */
 .xwn-main .hero-sub,
@@ -7349,13 +7136,8 @@ body[data-xwn-view="news"]
     margin-left: 32px !important;
 }}
 
-/* Protection visuelle contre un éventuel bouton résiduel. */
-.xwn-main .theme-switch {{
-    display: none !important;
-}}
 
-
-/* G1.4b.3 - Affiches dans l'aperçu */
+/* Affiches dans l'aperçu */
 
 .xwn-poster-placeholder {{
     overflow: hidden;
@@ -7371,7 +7153,7 @@ body[data-xwn-view="news"]
 }}
 
 
-/* G1.4c - Grille de six affiches */
+/* Grille de six affiches */
 
 .xwn-recent-panel {{
     container: xwn-posters / inline-size;
@@ -7438,7 +7220,7 @@ body[data-xwn-view="dashboard"]
 }}
 
 
-/* G1.4d - Hauteur adaptative du tableau de bord */
+/* Hauteur adaptative du tableau de bord */
 
 /* Conserver le grand cadre dans la hauteur du navigateur. */
 body[data-xwn-view="dashboard"] .xwn-layout {{
@@ -7526,7 +7308,7 @@ body[data-xwn-view="dashboard"] .xwn-recent-row {{
 }}
 
 
-/* G1.4d.1 - Six affiches sans separateurs */
+/* Six affiches sans separateurs */
 
 /* Supprimer les traits et espaces verticaux inutiles. */
 body[data-xwn-view="dashboard"]
@@ -7553,7 +7335,7 @@ body[data-xwn-view="dashboard"]
 }}
 
 
-/* G1.4d.2 - Espacement des affiches */
+/* Espacement des affiches */
 
 /* Répartir l'espace disponible dans le panneau. */
 body[data-xwn-view="dashboard"] .xwn-recent-list {{
@@ -7580,7 +7362,7 @@ body[data-xwn-view="dashboard"]
 }}
 
 
-/* G1.4d.3 - Marge inferieure du cadre */
+/* Marge inferieure du cadre */
 
 /* Cadre centre : 14px en haut et en bas.
    Ne concerne que le tableau de bord sur ordinateur. */
@@ -7592,7 +7374,7 @@ body[data-xwn-view="dashboard"]
 
 
 
-/* G2.4 : films, séries et épisodes par catégorie, mêmes cartes compactes. */
+/* films, séries et épisodes par catégorie, mêmes cartes compactes. */
 body[data-xwn-view="news"] .xwn-media-category {{
     margin: 0 0 16px;
     padding: 11px 12px 12px;
@@ -7749,7 +7531,7 @@ body[data-xwn-view="news"] .xwn-media-card .event-category {{
     }}
 }}
 
-/* G2.1 - Barre de sélection des Nouveautés : deux groupes sur une ligne */
+/* Barre de sélection des Nouveautés : deux groupes sur une ligne */
 body[data-xwn-view="news"] .xwn-filter-groups {{
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
@@ -7799,10 +7581,6 @@ body[data-xwn-view="news"] .xwn-filter-buttons .filter-btn:focus-visible {{
     outline: 3px solid #ecf4fa;
     outline-offset: 2px;
 }}
-body[data-xwn-view="news"] .toolbar-actions {{
-    display: flex;
-    flex: 0 0 auto;
-}}
 @media (max-width: 930px) {{
     body[data-xwn-view="news"] .xwn-filter-groups {{
         gap: 12px;
@@ -7824,7 +7602,7 @@ body[data-xwn-view="news"] .toolbar-actions {{
 
 
 
-/* G2.2 - Sélecteur de journée (7/30 jours) */
+/* Sélecteur de journée (7/30 jours) */
 body[data-xwn-view="news"] .xwn-day-picker {{
     position: sticky;
     top: 0;
@@ -8008,12 +7786,12 @@ body[data-xwn-view="news"] .xwn-day-empty[hidden] {{
     }}
 }}
 
-/* G2.2a : navigation fluide entre les trois périodes. */
+/* navigation fluide entre les trois périodes. */
 body[data-xwn-view="news"] .period-tab.is-period-loading {{
     cursor: progress;
 }}
 
-/* G2.1b - Cadre identique entre Tableau de bord et Nouveautés.
+/* Cadre identique entre Tableau de bord et Nouveautés.
    La liste des résultats défile à l'intérieur du cadre, pas le cadre. */
 @media (min-width: 1101px) and (min-height: 700px) {{
     body[data-xwn-view="news"] .wrap {{
@@ -8047,7 +7825,7 @@ body[data-xwn-view="news"] .period-tab.is-period-loading {{
 }}
 
 
-/* G2.5 — Synopsis au survol de la seule affiche, hors de la grille. */
+/* Synopsis au survol de la seule affiche, hors de la grille. */
 body[data-xwn-view="news"] .xwn-media-poster[data-synopsis-id],
 body[data-xwn-view="dashboard"] .xwn-poster-placeholder[data-synopsis-id] {{
     cursor: help;
@@ -8084,7 +7862,7 @@ body[data-xwn-view="dashboard"] .xwn-poster-placeholder[data-synopsis-id]:focus-
 
 
 
-/* G2.6a - Palette Paramètres harmonisée avec le bleu acier.
+/* Palette Paramètres harmonisée avec le bleu acier.
    Les champs restent plus foncés pour conserver la lisibilité. */
 body[data-xwn-view="settings"] #settingsModal {{
     --settings-bg: #304e68;
@@ -8148,7 +7926,7 @@ body[data-xwn-view="settings"] #settingsModal .xwn-tmdb-credits img {{
     margin-right: 12px;
 }}
 
-/* G2.6 - Paramètres en troisième vue dans le cadre métallique commun.
+/* Paramètres en troisième vue dans le cadre métallique commun.
    Le formulaire existant n'est plus une fenêtre superposée. */
 body[data-xwn-view="settings"] .wrap {{
     padding-bottom: 14px !important;
@@ -8235,7 +8013,7 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
 }}
 
 
-/* G2.6c — Actions manuelles dans la colonne, statuts superposes sans tasser la langue. */
+/* Actions manuelles dans la colonne, statuts superposes sans tasser la langue. */
 .xwn-side-bottom {{
     display: flex;
     flex-direction: column;
@@ -8383,46 +8161,6 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
         </div>
     </div>
 </header>
-<script>
-(() => {{
-    const root = document.documentElement;
-    const button = document.getElementById("themeSwitch");
-    const icon = document.getElementById("themeSwitchIcon");
-    const text = document.getElementById("themeSwitchText");
-
-    if (!button || !icon || !text) return;
-
-    const lightLabel = "{L("Clair", "Light")}";
-    const darkLabel = "{L("Sombre", "Dark")}";
-
-    function updateThemeButton() {{
-        const current = root.getAttribute("data-theme") === "light" ? "light" : "dark";
-
-        if (current === "light") {{
-            icon.textContent = "🌙";
-            text.textContent = darkLabel;
-        }} else {{
-            icon.textContent = "☀️";
-            text.textContent = lightLabel;
-        }}
-    }}
-
-    button.addEventListener("click", () => {{
-        const current = root.getAttribute("data-theme") === "light" ? "light" : "dark";
-        const next = current === "light" ? "dark" : "light";
-
-        root.setAttribute("data-theme", next);
-
-        try {{
-            localStorage.setItem("xtream-theme", next);
-        }} catch (_) {{}}
-
-        updateThemeButton();
-    }});
-
-    updateThemeButton();
-}})();
-</script>
 
 <nav class="toolbar">
     <div class="toolbar-main">
@@ -8541,7 +8279,7 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
 
 <script>
 
-/* G1.2c : aperçu à partir des événements existants */
+/* aperçu à partir des événements existants */
 window.addEventListener('DOMContentLoaded', () => {{
     const list = document.getElementById('xwnRecentItems');
     const empty = document.getElementById('xwnRecentEmpty');
@@ -8617,7 +8355,7 @@ window.addEventListener('DOMContentLoaded', () => {{
         poster.className = 'xwn-poster-placeholder';
         poster.textContent = '▧';
 
-        // G2.5a : les six affiches du Tableau de bord réutilisent les
+        // les six affiches du Tableau de bord réutilisent les
         // identifiants TMDb de leurs cartes originales (films/séries/épisodes).
         // Aucun appel au fournisseur et aucune requête supplémentaire au scan.
         const sourcePoster = card.querySelector('.xwn-media-poster[data-synopsis-id]');
@@ -8631,7 +8369,7 @@ window.addEventListener('DOMContentLoaded', () => {{
             poster.setAttribute('aria-hidden', 'true');
         }}
 
-        // G1.4b.3 : image facultative du fournisseur.
+        // image facultative du fournisseur.
         const posterUrl = card.dataset.poster || '';
 
         if (posterUrl) {{
@@ -8766,7 +8504,7 @@ window.addEventListener('DOMContentLoaded', () => {{
 
 
 
-/* G1.3b.2 - Navigation persistante et URL */
+/* Navigation persistante et URL */
 window.addEventListener('DOMContentLoaded', () => {{
     const full = document.getElementById('xwnFullEvents');
     const dashboard = document.querySelector(
@@ -8794,7 +8532,7 @@ window.addEventListener('DOMContentLoaded', () => {{
         const isSettings = view === 'settings';
         const wasSettings = document.body.dataset.xwnView === 'settings';
 
-        /* G1.3b.3 - Tableau de bord sur aujourd'hui */
+        /* Tableau de bord sur aujourd'hui */
         if (view === 'dashboard') {{
             const url = new URL(window.location.href);
             const currentDays = url.searchParams.get('days') || '1';
@@ -8820,7 +8558,7 @@ window.addEventListener('DOMContentLoaded', () => {{
         settingsPanel.setAttribute('aria-hidden', isSettings ? 'false' : 'true');
         if (returnView) returnView.value = view;
 
-        // G2.1 : l'aperçu global reste possible sur le Tableau de bord.
+        // l'aperçu global reste possible sur le Tableau de bord.
         // Sur Nouveautés, sélectionner Films si aucun filtre n'est actif.
         if (isNews && !document.querySelector('.filter-btn.active')) {{
             document.querySelector('.filter-btn[data-filter="film"]')?.click();
@@ -8901,7 +8639,7 @@ window.addEventListener('DOMContentLoaded', () => {{
 const searchInput = document.getElementById('searchInput');
 const filterButtons = [...document.querySelectorAll('.filter-btn')];
 
-/* G1.2b : utiliser le moteur de filtres existant */
+/* utiliser le moteur de filtres existant */
 window.addEventListener('DOMContentLoaded', () => {{
     const statButtons = [
         ...document.querySelectorAll('.xwn-stat-button')
@@ -8959,7 +8697,7 @@ window.addEventListener('DOMContentLoaded', () => {{
     syncStatSelection();
 }});
 
-// G2.2a : ces nœuds sont renouvelés lorsque la période change sans recharger.
+// ces nœuds sont renouvelés lorsque la période change sans recharger.
 let cards = [...document.querySelectorAll('#events .event-card')];
 let details = [...document.querySelectorAll('#events .section')];
 let dayGroups = [...document.querySelectorAll('#events .day-group')];
@@ -9115,7 +8853,7 @@ function applyFilters() {{
         }}
     }});
 
-    // G2.4 : chaque type de contenu a ses propres categories repliables.
+    // chaque type de contenu a ses propres categories repliables.
     // La recherche ne deploie que les rubriques contenant des correspondances.
     document.querySelectorAll('#events .xwn-media-category').forEach(group => {{
         const visibleItems = [...group.querySelectorAll('.event-card')]
@@ -9297,7 +9035,7 @@ filterButtons.forEach(btn => {{
 restoreActiveButton();
 applyFilters();
 
-// G2.2a : réutiliser les contrôles de date après remplacement des résultats.
+// réutiliser les contrôles de date après remplacement des résultats.
 function bindDayControls() {{
     dayTiles.forEach(tile => {{
         tile.addEventListener('click', () => {{
@@ -9440,7 +9178,7 @@ let previousScanRunning = false;
 let scanFinishedDisplayUntil = 0;
 const PAGE_REFRESH_MS = 300000;
 
-// G2.3d : sauvegarder la vue avant un rechargement automatique ou apres scan.
+// sauvegarder la vue avant un rechargement automatique ou apres scan.
 // La sauvegarde est consommee une seule fois : une visite normale garde les
 // categories fermees par defaut.
 const XWN_RELOAD_STATE_KEY = 'xwnNewsReloadState';
@@ -9998,7 +9736,7 @@ document.querySelectorAll('.mini-select').forEach(btn => {{
     }});
 }});
 
-/* G2.5 - Survol de l'affiche seulement, cache SQLite côté serveur. */
+/* Survol de l'affiche seulement, cache SQLite côté serveur. */
 (() => {{
     const popup = document.getElementById('xwnSynopsisPopup');
     if (!popup) return;
@@ -10111,7 +9849,7 @@ document.querySelectorAll('.mini-select').forEach(btn => {{
     window.addEventListener('scroll', () => {{ if (!touchPinned) closePopup(); }}, true);
 }})();
 
-/* G2.5b : secours TMDb seulement pour les affiches Xtream manquantes/illisibles. */
+/* secours TMDb seulement pour les affiches Xtream manquantes/illisibles. */
 (() => {{
     const selector = '.xwn-media-poster[data-synopsis-id], .xwn-poster-placeholder[data-synopsis-id]';
     const attached = new WeakSet();
