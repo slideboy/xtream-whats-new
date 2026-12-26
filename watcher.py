@@ -3993,7 +3993,7 @@ def fmt_dt_short(value):
 
 
 # TMDb, uniquement à la demande depuis les affiches des nouveautés.
-# Identifiants/API dans .env.dev (TMDB_API_READ_ACCESS_TOKEN), jamais dans SQLite.
+# Jeton TMDb via la variable d'environnement TMDB_API_READ_ACCESS_TOKEN, jamais dans SQLite.
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 TMDB_CACHE_DAYS = 150       # Durée limitée : ne pas conserver les données indéfiniment.
 TMDB_NEGATIVE_CACHE_HOURS = 24
@@ -9801,7 +9801,7 @@ document.querySelectorAll('.mini-select').forEach(btn => {{
         if (chosen !== poster || !poster.isConnected) return;
         let msg = '';
         if (data.status === 'found') msg = data.synopsis;
-        else if (data.status === 'unconfigured') msg = UI_LANG === 'fr' ? 'TMDB non configuré : ajoutez le jeton API dans .env.dev.' : 'TMDB is not configured: add the API token to .env.dev.';
+        else if (data.status === 'unconfigured') msg = UI_LANG === 'fr' ? 'TMDb non configuré : renseignez la variable TMDB_API_READ_ACCESS_TOKEN dans la configuration de votre conteneur Docker.' : 'TMDb is not configured: set the TMDB_API_READ_ACCESS_TOKEN environment variable in your Docker container configuration.';
         else if (data.status === 'unavailable') msg = UI_LANG === 'fr' ? 'Service TMDB momentanément indisponible.' : 'TMDB is temporarily unavailable.';
         else msg = UI_LANG === 'fr' ? 'Aucun synopsis fiable disponible pour ce titre.' : 'No reliable synopsis available for this title.';
         display(poster, msg, data.status === 'found' ? `Source : TMDB${{data.synopsis_language === 'en-US' && UI_LANG === 'fr' ? ' (anglais)' : ''}}` : '');
