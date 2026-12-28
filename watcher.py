@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 import json
+import shutil
 import os
 import re
+import sys
 import sqlite3
 import smtplib
 import ssl
 import threading
+import tempfile
 import time
 import traceback
 import unicodedata
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
+from email.parser import BytesParser
+from email import policy
+from contextlib import closing
 
 HISTORY_RETENTION_DAYS = 45
 DB_MAINTENANCE_INTERVAL_HOURS = 24
@@ -1890,7 +1896,8 @@ def flush_email_digest(force=False):
 def email_digest_loop():
     while True:
         try:
-            flush_email_digest(force=False)
+            if not RESTORE_PENDING.is_set() and not RESTORE_PENDING_PATH.exists():
+                flush_email_digest(force=False)
         except Exception as exc:
             print(f"[WARN] Planificateur email: {sanitize_watcher_error(exc)}", flush=True)
         EMAIL_WAKE.wait(EMAIL_CHECK_SECONDS)
@@ -2072,6 +2079,11 @@ def get_scan_status(lang=None):
             last_success = get_meta(conn, "last_success", "")
             duration = get_meta(conn, "last_sync_duration_seconds", "")
             last_error = get_meta(conn, "last_error", "")
+            last_error_at = get_meta(conn, "last_error_at", "")
+            last_attempt = get_meta(conn, "scan_last_attempt", "")
+            last_trigger = get_meta(conn, "scan_last_trigger", "")
+            latest_baseline_country = get_meta(conn, "last_manual_baseline_country", "")
+            latest_baseline_completed = get_meta(conn, f"country_baseline_reset_completed:{latest_baseline_country}", "") if latest_baseline_country else ""
     except Exception:
         settings = {
             "interval_minutes": normalize_scan_interval(CFG.get("interval_minutes", 15)),
@@ -2082,6 +2094,11 @@ def get_scan_status(lang=None):
         last_success = ""
         duration = ""
         last_error = ""
+        last_error_at = ""
+        last_attempt = ""
+        last_trigger = ""
+        latest_baseline_country = ""
+        latest_baseline_completed = ""
 
     lang = normalize_ui_language(lang or settings.get("language", "fr")) if isinstance(settings, dict) else normalize_ui_language(lang)
     if not lang:
@@ -2092,6 +2109,10 @@ def get_scan_status(lang=None):
         trigger = safe_text(SCAN_STATE.get("trigger"))
         started_at = safe_text(SCAN_STATE.get("started_at"))
 
+    try:
+        baseline_state = baseline_guard_state()
+    except Exception as exc:
+        baseline_state = {"error": sanitize_watcher_error(exc)}
     next_due = scan_next_due(settings)
     last_dt = parse_local_iso(last_success)
     return {
@@ -2105,6 +2126,17 @@ def get_scan_status(lang=None):
         "next_detail": ui_text(lang, "Scan en cours…", "Scan running…") if running else next_due.strftime("%H:%M"),
         "duration_seconds": safe_text(duration) or "—",
         "last_error": safe_text(last_error),
+        "last_error_at": last_error_at,
+        "last_attempt_iso": last_attempt,
+        "last_trigger": last_trigger,
+        "baseline": {
+            "active": bool(baseline_state),
+            "country": safe_text((baseline_state or {}).get("country")),
+            "token": safe_text((baseline_state or {}).get("token")),
+            "error": safe_text((baseline_state or {}).get("error")),
+            "last_country": latest_baseline_country,
+            "last_completed_token": latest_baseline_completed,
+        },
     }
 
 
@@ -2130,6 +2162,8 @@ def _scan_worker(trigger):
 
 
 def start_scan(trigger="manual"):
+    if RESTORE_PENDING.is_set() or RESTORE_PENDING_PATH.exists():
+        return False
     if not SCAN_RUN_LOCK.acquire(blocking=False):
         return False
     with SCAN_STATE_LOCK:
@@ -2159,14 +2193,32 @@ def prune_backups(keep):
     return len(list(BACKUP_DIR.glob("nouveautes-*.sqlite3")))
 
 
+def prune_manual_backups(keep=10):
+    """Conserve les sauvegardes manuelles les plus récentes uniquement."""
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    files = sorted(
+        BACKUP_DIR.glob("manuel-*.sqlite3"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for old in files[max(1, int(keep)):]:
+        try:
+            old.unlink()
+        except FileNotFoundError:
+            pass
+    return len(list(BACKUP_DIR.glob("manuel-*.sqlite3")))
+
+
 def create_db_backup(trigger="manual"):
     """Crée une copie SQLite cohérente via l'API backup native de SQLite."""
     with BACKUP_LOCK:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         now_local = datetime.now(TZ)
         stamp = now_local.strftime("%Y-%m-%d_%H-%M-%S")
-        final_path = BACKUP_DIR / f"nouveautes-{stamp}.sqlite3"
-        tmp_path = BACKUP_DIR / f".nouveautes-{stamp}.sqlite3.tmp"
+        # Les sauvegardes manuelles sont indépendantes de la rotation automatique.
+        prefix = "nouveautes" if trigger == "auto" else "manuel"
+        final_path = BACKUP_DIR / f"{prefix}-{stamp}.sqlite3"
+        tmp_path = BACKUP_DIR / f".{prefix}-{stamp}.sqlite3.tmp"
 
         try:
             if tmp_path.exists():
@@ -2191,7 +2243,7 @@ def create_db_backup(trigger="manual"):
                 conn.commit()
                 keep = settings["keep"]
 
-            count = prune_backups(keep)
+            count = prune_backups(keep) if trigger == "auto" else prune_manual_backups(10)
             print(
                 f"[OK] Sauvegarde SQLite ({trigger}) : {final_path.name} · "
                 f"{count} sauvegarde(s) conservée(s).",
@@ -2218,6 +2270,312 @@ def create_db_backup(trigger="manual"):
             return {"ok": False, "error": message}
 
 
+
+# Source commune pour la future interface de restauration et les contrôles en lecture seule.
+BACKUP_ALLOWED_PREFIXES = ("nouveautes-", "manuel-", "avant_recreation_reference_", "avant_restauration_")
+
+
+def resolve_restore_candidate(filename):
+    """N'accepte qu'un fichier SQLite présent directement dans /data/backups."""
+    filename = safe_text(filename)
+    if (not filename or filename in (".", "..") or
+            "/" in filename or "\\" in filename or "\x00" in filename or
+            not filename.endswith(".sqlite3") or
+            not filename.startswith(BACKUP_ALLOWED_PREFIXES)):
+        raise ValueError("Nom de sauvegarde non autorisé")
+    path = BACKUP_DIR / filename
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Fichier de sauvegarde absent ou non autorisé")
+    return path
+
+
+def list_restore_candidates():
+    """Inventaire des sauvegardes restaurables, sans les ouvrir en écriture."""
+    result = []
+    if not BACKUP_DIR.is_dir():
+        return result
+    for path in BACKUP_DIR.iterdir():
+        try:
+            path = resolve_restore_candidate(path.name)
+            stat = path.stat()
+            if path.name.startswith("nouveautes-"):
+                group = "automatique_ou_ancienne"
+            elif path.name.startswith("manuel-"):
+                group = "manuelle"
+            else:
+                group = "securite"
+            result.append({"name": path.name, "bytes": stat.st_size,
+                           "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                           "group": group})
+        except (OSError, ValueError):
+            continue
+    return sorted(result, key=lambda x: x["modified_at"], reverse=True)
+
+
+def inspect_restore_candidate(filename):
+    """Contrôle non destructif avant toute future restauration."""
+    path = resolve_restore_candidate(filename)
+    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    with sqlite3.connect(uri, uri=True, timeout=10) as conn:
+        check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if check != "ok":
+            return {"ok": False, "error": "Intégrité SQLite incorrecte"}
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required = {"meta", "movies", "series", "episodes", "events",
+                    "available_categories", "country_preferences", "category_preferences"}
+        missing = sorted(required - tables)
+        if missing:
+            return {"ok": False, "error": "Tables applicatives manquantes", "missing": missing}
+        return {"ok": True, "name": path.name, "bytes": path.stat().st_size,
+                "tables": len(tables), "integrity": check}
+
+
+
+# Restauration en deux phases : la base active n'est jamais remplacee dans
+# un processus qui a encore des connexions SQLite ouvertes.
+RESTORE_PENDING_PATH = BASE / ".restauration-en-attente.sqlite3"
+RESTORE_STAGE_TMP = BASE / ".restauration-preparation.sqlite3"
+RESTORE_MAX_UPLOAD = 96 * 1024 * 1024
+RESTORE_PENDING = threading.Event()
+# Fichiers internes : jamais proposes dans la liste des sauvegardes utilisateur.
+RESTORE_GUARD_PATH = BASE / ".restauration-retour-arriere.sqlite3"
+RESTORE_GUARD_TMP = BASE / ".restauration-retour-arriere.tmp"
+RESTORE_JOURNAL_PATH = BASE / ".restauration-transaction.json"
+RESTORE_JOURNAL_TMP = BASE / ".restauration-transaction.tmp"
+
+
+def write_restore_journal(state):
+    """Etat persistant de restauration, avec publication atomique."""
+    with open(RESTORE_JOURNAL_TMP, "w", encoding="utf-8") as file:
+        json.dump({"state": state}, file)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(RESTORE_JOURNAL_TMP, RESTORE_JOURNAL_PATH)
+    directory_fd = os.open(BASE, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def read_restore_journal():
+    if not RESTORE_JOURNAL_PATH.exists():
+        return None
+    state = json.loads(RESTORE_JOURNAL_PATH.read_text(encoding="utf-8")).get("state")
+    if state not in ("protected", "committed"):
+        raise RuntimeError("Etat de restauration inconnu : intervention requise")
+    return state
+
+
+def rollback_interrupted_restore():
+    """Recupere l'ancienne base sans laisser un WAL de la base remplacee."""
+    state = read_restore_journal()
+    if state is None:
+        return False
+    if state == "committed":
+        RESTORE_GUARD_PATH.unlink(missing_ok=True)
+        RESTORE_JOURNAL_PATH.unlink(missing_ok=True)
+        return False
+
+    # La protection reste intacte tant que la recuperation n'est pas terminee.
+    verify_sqlite_restore_file(RESTORE_GUARD_PATH)
+    if DB_PATH.exists():
+        try:
+            # Le WAL de la base courante doit etre traite AVANT le remplacement.
+            # Ne jamais effacer brutalement le WAL d'une connexion SQLite active.
+            with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+                busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if busy:
+                    raise RuntimeError("Journal WAL occupe : recuperation reportee")
+                mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                if mode.lower() != "delete":
+                    raise RuntimeError("Impossible de fermer le WAL avant recuperation")
+        except sqlite3.DatabaseError as exc:
+            # Une base restauree corrompue ne peut pas etre checkpointée.
+            # Aucun worker ni serveur ne tourne pendant ce retour arriere.
+            # Les fichiers auxiliaires de cette base seront abandonnes.
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                raise
+            print("[ALERTE] Base restauree illisible ; recuperation depuis la copie validee.", flush=True)
+
+    for suffix in ("-wal", "-shm"):
+        Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
+
+    # Conserver la sauvegarde jusqu'apres la publication du retour arriere :
+    # si le processus s'arrete pendant cette sequence, le prochain demarrage
+    # peut recommencer la recuperation avec le meme fichier intact.
+    RESTORE_GUARD_TMP.unlink(missing_ok=True)
+    try:
+        with open(RESTORE_GUARD_PATH, "rb") as source, open(RESTORE_GUARD_TMP, "wb") as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+            target.flush()
+            os.fsync(target.fileno())
+        verify_sqlite_restore_file(RESTORE_GUARD_TMP)
+        os.replace(RESTORE_GUARD_TMP, DB_PATH)
+        directory_fd = os.open(BASE, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        RESTORE_PENDING_PATH.unlink(missing_ok=True)
+        RESTORE_JOURNAL_PATH.unlink(missing_ok=True)
+        RESTORE_GUARD_PATH.unlink(missing_ok=True)
+    finally:
+        RESTORE_GUARD_TMP.unlink(missing_ok=True)
+    print("[ALERTE] Restauration interrompue : ancienne base recuperee.", flush=True)
+    return True
+
+
+def finalize_restore_after_boot():
+    """Confirme uniquement apres init, controle SQLite et creation du serveur HTTP."""
+    if read_restore_journal() != "protected":
+        # Nettoyage d'un ancien fichier orphelin apres redemarrage interrompu.
+        if not RESTORE_JOURNAL_PATH.exists():
+            RESTORE_GUARD_PATH.unlink(missing_ok=True)
+        return
+    with closing(db()) as conn:
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise RuntimeError("Base restauree invalide apres initialisation")
+        # Confirme aussi l'acces aux donnees et aux parametres applicatifs.
+        get_backup_settings(conn)
+        conn.execute("SELECT 1 FROM series LIMIT 1").fetchone()
+        conn.execute("SELECT 1 FROM events LIMIT 1").fetchone()
+    write_restore_journal("committed")
+    RESTORE_GUARD_PATH.unlink(missing_ok=True)
+    RESTORE_JOURNAL_PATH.unlink(missing_ok=True)
+    print("[OK] Restauration validee ; sauvegarde technique temporaire supprimee.", flush=True)
+
+
+def verify_sqlite_restore_file(path):
+    """Base autonome, saine et schema applicatif reconnaissable."""
+    if not path.is_file() or path.is_symlink() or path.stat().st_size < 4096:
+        raise ValueError("Fichier SQLite absent ou invalide")
+    wal = Path(str(path) + "-wal")
+    if wal.exists() and wal.stat().st_size:
+        raise ValueError("Sauvegarde avec journal WAL non vide : fichier non autonome")
+    # La connexion read-only evite de creer les journaux SQLite d'une archive.
+    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    with sqlite3.connect(uri, uri=True, timeout=10) as conn:
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("Controle d'integrite SQLite en echec")
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required = {"meta", "movies", "series", "episodes", "events", "available_categories",
+                    "country_preferences", "category_preferences"}
+        if not required <= names:
+            raise ValueError("Base incompatible : tables manquantes : " + ", ".join(sorted(required - names)))
+        essential_columns = {
+            "meta": {"key", "value"},
+            "movies": {"id", "category"},
+            "series": {"id", "category"},
+            "episodes": {"series_id", "episode_id"},
+            "events": {"event_key", "detected_at"},
+            "available_categories": {"kind", "category_id", "country_code"},
+            "country_preferences": {"country_code", "enabled"},
+            "category_preferences": {"kind", "category_id", "enabled"},
+        }
+        for table, columns in essential_columns.items():
+            available = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if not columns <= available:
+                raise ValueError("Base incompatible : colonnes manquantes dans " + table)
+    return True
+
+
+def prepare_restore(source_path):
+    """Copie une sauvegarde valide vers une base autonome appliquee au redemarrage."""
+    if not SCAN_RUN_LOCK.acquire(blocking=False):
+        raise ValueError("Un scan est en cours : recommencer une fois termine")
+    try:
+        with LOCK, BACKUP_LOCK:
+            if RESTORE_PENDING_PATH.exists() or RESTORE_PENDING.is_set() or RESTORE_JOURNAL_PATH.exists():
+                raise ValueError("Une restauration est deja en attente ou en cours")
+            if baseline_guard_state() is not None:
+                raise ValueError("Une reconstruction de reference est en cours : attendre le scan avant restauration")
+            verify_sqlite_restore_file(source_path)
+            if RESTORE_STAGE_TMP.exists():
+                RESTORE_STAGE_TMP.unlink()
+            try:
+                # sqlite3.backup consolide aussi une archive ayant un journal WAL.
+                with closing(sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True, timeout=30)) as src:
+                    with closing(sqlite3.connect(RESTORE_STAGE_TMP, timeout=30)) as dest:
+                        src.backup(dest)
+                verify_sqlite_restore_file(RESTORE_STAGE_TMP)
+                os.replace(RESTORE_STAGE_TMP, RESTORE_PENDING_PATH)
+                RESTORE_PENDING.set()
+                return {"ok": True, "message": "Restauration préparée. Application automatique en cours.",
+                        "restart_required": False, "restarting": True}
+            finally:
+                if RESTORE_STAGE_TMP.exists():
+                    RESTORE_STAGE_TMP.unlink()
+    finally:
+        SCAN_RUN_LOCK.release()
+
+
+def apply_pending_restore_on_startup():
+    """Prepare le remplacement avant init_db, sans ouvrir de worker ou serveur."""
+    # Une interruption avant confirmation est traitee conservativement : retour
+    # a l'ancienne base, jamais une validation implicite du nouveau fichier.
+    if read_restore_journal() is not None:
+        rollback_interrupted_restore()
+        return
+    if not RESTORE_PENDING_PATH.exists():
+        return
+    verify_sqlite_restore_file(RESTORE_PENDING_PATH)
+    if not DB_PATH.exists():
+        raise RuntimeError("Base active absente : restauration annulee")
+    # Backup SQLite natif, et non simple copie, pour inclure les transactions WAL.
+    RESTORE_GUARD_TMP.unlink(missing_ok=True)
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=30)) as src:
+            with closing(sqlite3.connect(RESTORE_GUARD_TMP, timeout=30)) as dest:
+                src.backup(dest)
+        verify_sqlite_restore_file(RESTORE_GUARD_TMP)
+        os.replace(RESTORE_GUARD_TMP, RESTORE_GUARD_PATH)
+        # La presence du journal impose la recuperation en cas de crash.
+        write_restore_journal("protected")
+        with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            if mode.lower() != "delete":
+                raise RuntimeError("Impossible de fermer le journal WAL avant restauration")
+        for suffix in ("-wal", "-shm"):
+            Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
+        os.replace(RESTORE_PENDING_PATH, DB_PATH)
+        print("[INFO] Base remplacee ; validation au demarrage en cours.", flush=True)
+    except Exception:
+        # La copie de secours n'est jamais supprimee sur echec.
+        if RESTORE_JOURNAL_PATH.exists():
+            rollback_interrupted_restore()
+        raise
+    finally:
+        RESTORE_GUARD_TMP.unlink(missing_ok=True)
+
+
+def read_restore_upload(content_type, raw):
+    if not content_type.lower().startswith("multipart/form-data;"):
+        raise ValueError("Envoi multipart/form-data requis")
+    message = BytesParser(policy=policy.default).parsebytes(
+        ("Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n").encode() + raw
+    )
+    for item in message.iter_parts():
+        if item.get_param("name", header="content-disposition") == "file":
+            payload = item.get_payload(decode=True)
+            if not payload or len(payload) > RESTORE_MAX_UPLOAD:
+                raise ValueError("Fichier vide ou trop volumineux")
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            uploaded = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", prefix=".verification-import-", suffix=".sqlite3",
+                    dir=BACKUP_DIR, delete=False
+                ) as handle:
+                    uploaded = Path(handle.name)
+                    handle.write(payload)
+                return uploaded
+            except Exception:
+                if uploaded is not None:
+                    uploaded.unlink(missing_ok=True)
+                raise
+    raise ValueError("Aucun fichier SQLite transmis")
 
 def get_backup_status(lang=None):
     """Retourne l'état courant des sauvegardes pour l'UI et l'API."""
@@ -2253,6 +2611,18 @@ def get_backup_status(lang=None):
                 value = value.replace(".", ",")
         return f"{value} {units[index]}"
 
+    try:
+        manual_files = list(BACKUP_DIR.glob("manuel-*.sqlite3"))
+    except Exception:
+        manual_files = []
+
+    manual_total_bytes = 0
+    for manual_file in manual_files:
+        try:
+            manual_total_bytes += manual_file.stat().st_size
+        except Exception:
+            pass
+
     if not files:
         return {
             "label": ui_text(lang, "Aucune sauvegarde", "No backup"),
@@ -2263,6 +2633,8 @@ def get_backup_status(lang=None):
             "latest_iso": "",
             "latest_size": "—",
             "total_size": human_size(0),
+            "manual_count": len(manual_files),
+            "manual_total_size": human_size(manual_total_bytes),
         }
 
     latest = files[0]
@@ -2310,6 +2682,8 @@ def get_backup_status(lang=None):
         "latest_iso": latest_iso,
         "latest_size": human_size(latest_size_bytes),
         "total_size": human_size(total_size_bytes),
+        "manual_count": len(manual_files),
+        "manual_total_size": human_size(manual_total_bytes),
     }
 
 def backup_is_due(settings, now_local=None):
@@ -2365,6 +2739,9 @@ def backup_is_due(settings, now_local=None):
 def backup_loop():
     while True:
         try:
+            if RESTORE_PENDING.is_set() or RESTORE_PENDING_PATH.exists():
+                time.sleep(BACKUP_CHECK_SECONDS)
+                continue
             with db() as conn:
                 settings = get_backup_settings(conn)
             if backup_is_due(settings):
@@ -2861,12 +3238,263 @@ def clear_pending_category_baselines(conn, kind, category_ids):
     """, [(kind, cid) for cid in ids])
 
 
-def reset_country_baseline(conn, country_code):
-    """Recrée la référence des catégories actuellement surveillées d'une zone.
+def pending_country_baseline_resets(conn):
+    """Pays en attente d'un premier scan de reconstruction réussi."""
+    prefix = "country_baseline_reset_pending:"
+    return {
+        safe_text(row["key"])[len(prefix):]
+        for row in conn.execute("SELECT key FROM meta WHERE key LIKE ?", (prefix + "%",))
+        if safe_text(row["key"])[len(prefix):]
+    }
 
-    Le scan suivant absorbera le catalogue courant sans créer de faux événements.
-    Les événements déjà présents pour les catégories de cette zone sont retirés afin
-    qu'une ancienne activation (avant l'ajout de la baseline) puisse être nettoyée.
+
+def purge_country_reference_for_scan(conn, country_codes, vod_all, series_all):
+    """Purge l'ancien état du pays avant le premier scan de reconstruction.
+
+    La ligne d'un élément partagé doit être préservée lorsqu'il est encore
+    rattaché à un autre pays. On s'appuie sur les category_ids actuels fournis
+    par le panel ; les lignes dont la catégorie principale est étrangère ne
+    sont jamais effacées pour un reset du pays demandé.
+    """
+    codes = set(country_codes)
+    if not codes:
+        return {"movies": 0, "series": 0, "episodes": 0}
+
+    categories = {
+        (safe_text(r["kind"]), safe_text(r["category_id"])): safe_text(r["country_code"])
+        for r in conn.execute("SELECT kind,category_id,country_code FROM available_categories")
+    }
+    # Construire les relations actuelles AVANT de supprimer quoi que ce soit.
+    # Les items d'autres pays sont disponibles lorsque la requête fournisseur
+    # renvoie le catalogue global, sinon on reste conservateur.
+    shared_elsewhere = {"vod": set(), "series": set()}
+    for kind, items, id_key in (
+        ("vod", vod_all, "stream_id"),
+        ("series", series_all, "series_id"),
+    ):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = safe_text(item.get(id_key) or item.get("id"))
+            if not item_id:
+                continue
+            item_countries = {
+                categories.get((kind, cid), "OTHER")
+                for cid in item_category_ids(item)
+            }
+            if any(code not in codes and code != "OTHER" for code in item_countries):
+                shared_elsewhere[kind].add(item_id)
+
+    counts = {"movies": 0, "series": 0, "episodes": 0}
+    # Une référence d'un autre pays peut partager le même ID. La série
+    # partagée ne doit pas voir son cache d'épisodes effacé plus loin.
+    protected_shared = {"vod": set(shared_elsewhere["vod"]),
+                        "series": set(shared_elsewhere["series"])}
+    for table, kind in (("movies", "vod"), ("series", "series")):
+        for row in conn.execute(f"SELECT id,category FROM {table}").fetchall():
+            item_id = safe_text(row["id"])
+            if detect_country(row["category"]) not in codes:
+                continue
+            if item_id in shared_elsewhere[kind]:
+                # Une association avec un autre pays existe réellement.
+                # Sa référence doit rester intacte.
+                continue
+            if table == "series":
+                counts["episodes"] += conn.execute(
+                    "SELECT COUNT(*) FROM episodes WHERE series_id=?", (item_id,)
+                ).fetchone()[0]
+                conn.execute("DELETE FROM episodes WHERE series_id=?", (item_id,))
+                conn.execute("DELETE FROM series_id_changes WHERE old_id=? OR new_id=?", (item_id, item_id))
+                conn.execute("DELETE FROM episode_id_changes WHERE series_id=?", (item_id,))
+            else:
+                conn.execute("DELETE FROM movie_id_changes WHERE old_id=? OR new_id=?", (item_id, item_id))
+            conn.execute("DELETE FROM tmdb_synopsis_cache WHERE content_kind IN (?,?) AND item_id=?",
+                         (("movie" if table == "movies" else "series"), table, item_id))
+            conn.execute(f"DELETE FROM {table} WHERE id=?", (item_id,))
+            counts[table] += 1
+
+    # Les catégories historiques du pays sont elles aussi une référence.
+    # Ne pas supprimer les préférences et leurs cases cochées.
+    for row in conn.execute("SELECT kind,category_id FROM available_categories WHERE country_code IN (" +
+                            ",".join("?" for _ in codes) + ")", tuple(codes)).fetchall():
+        conn.execute("DELETE FROM categories WHERE kind=? AND category_id=?",
+                     (row["kind"], row["category_id"]))
+    return counts, protected_shared
+
+
+# Protection independante de la restauration de fichier. La copie inclut
+# le WAL, mais n'est jamais publiee dans la liste des sauvegardes utilisateur.
+BASELINE_GUARD_PATH = BASE / ".recreation-reference-retour-arriere.sqlite3"
+BASELINE_GUARD_TMP = BASE / ".recreation-reference-retour-arriere.tmp"
+BASELINE_JOURNAL_PATH = BASE / ".recreation-reference-transaction.json"
+BASELINE_JOURNAL_TMP = BASE / ".recreation-reference-transaction.tmp"
+
+
+def baseline_guard_state():
+    if not BASELINE_JOURNAL_PATH.exists():
+        if BASELINE_GUARD_PATH.exists():
+            raise RuntimeError("Protection de reference presente sans journal : intervention requise")
+        return None
+    state = json.loads(BASELINE_JOURNAL_PATH.read_text(encoding="utf-8"))
+    if (not isinstance(state, dict) or
+            not isinstance(state.get("country"), str) or
+            not isinstance(state.get("token"), str)):
+        raise RuntimeError("Journal de reference invalide : intervention requise")
+    return state
+
+
+def write_baseline_guard_state(state):
+    with open(BASELINE_JOURNAL_TMP, "w", encoding="utf-8") as target:
+        json.dump(state, target)
+        target.flush()
+        os.fsync(target.fileno())
+    os.replace(BASELINE_JOURNAL_TMP, BASELINE_JOURNAL_PATH)
+    directory_fd = os.open(BASE, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def remove_baseline_guard():
+    # Journal supprime en DERNIER : tant que le journal existe, la protection
+    # n'est jamais consideree comme une operation anterieure oubliee.
+    BASELINE_GUARD_PATH.unlink(missing_ok=True)
+    BASELINE_JOURNAL_PATH.unlink(missing_ok=True)
+
+
+def baseline_integrity_is_broken():
+    """Ne signale une corruption qu'apres preuve SQLite, jamais sur une erreur reseau.
+
+    La lecture est non destructive ; une erreur de verrouillage ou d'E/S est
+    propagee et NE justifie pas le remplacement de toute la base.
+    """
+    try:
+        with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as conn:
+            return conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+    except sqlite3.DatabaseError as exc:
+        # SQLITE_CORRUPT=11 et SQLITE_NOTADB=26 sont des preuves de corruption.
+        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return True
+        raise
+
+
+def recover_corrupt_country_baseline():
+    """Retour arriere de dernier recours, UNIQUEMENT au demarrage sans workers.
+
+    La base complete est restauree, donc des changements posterieurs au reset
+    peuvent etre perdus. Ce risque est reserve a une corruption demontree.
+    Le journal et la copie originale survivent a tout echec de recuperation.
+    """
+    state = baseline_guard_state()
+    if state is None:
+        return False
+    if not baseline_integrity_is_broken():
+        return False
+
+    verify_sqlite_restore_file(BASELINE_GUARD_PATH)
+    print(f"[ALERTE] Corruption SQLite confirmee pendant la reference {state['country']} ; "
+          "retour a la copie technique d'avant operation.", flush=True)
+
+    # Aucune connexion/worker applicatif n'existe a ce stade de demarrage.
+    # Tenter la consolidation avant de remplacer les fichiers WAL/SHM.
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+            busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                raise RuntimeError("WAL occupe ; retour arriere reporte")
+            mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            if safe_text(mode).lower() != "delete":
+                raise RuntimeError("WAL non referme ; retour arriere reporte")
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise
+        # WAL de la base corrompue abandonne seulement apres preuve de corruption.
+
+    BASELINE_GUARD_TMP.unlink(missing_ok=True)
+    try:
+        with open(BASELINE_GUARD_PATH, "rb") as source, open(BASELINE_GUARD_TMP, "wb") as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+            target.flush()
+            os.fsync(target.fileno())
+        verify_sqlite_restore_file(BASELINE_GUARD_TMP)
+        for suffix in ("-wal", "-shm"):
+            Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
+        os.replace(BASELINE_GUARD_TMP, DB_PATH)
+        directory_fd = os.open(BASE, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        verify_sqlite_restore_file(DB_PATH)
+        # Ne retirer la protection qu'APRES verification de la base recuperee.
+        remove_baseline_guard()
+    finally:
+        BASELINE_GUARD_TMP.unlink(missing_ok=True)
+
+    print("[ALERTE] Ancienne base recuperee apres corruption de reference ; "
+          "verifier les changements depuis la demande.", flush=True)
+    return True
+
+
+def protect_country_baseline(conn, country):
+    """Photo SQLite coherente AVANT toute suppression d'evenements."""
+    if baseline_guard_state() is not None:
+        raise ValueError("Une recreation de reference est deja en cours ; attendre son scan")
+    if pending_country_baseline_resets(conn):
+        raise ValueError("Une recreation precedente attend encore son premier scan")
+    if RESTORE_PENDING.is_set() or RESTORE_PENDING_PATH.exists() or RESTORE_JOURNAL_PATH.exists():
+        raise ValueError("Une restauration est deja en cours")
+    token = f"{country}:{iso_now()}"
+    BASELINE_GUARD_TMP.unlink(missing_ok=True)
+    try:
+        with BACKUP_LOCK:
+            with closing(sqlite3.connect(DB_PATH, timeout=30)) as source:
+                with closing(sqlite3.connect(BASELINE_GUARD_TMP, timeout=30)) as target:
+                    source.backup(target)
+            verify_sqlite_restore_file(BASELINE_GUARD_TMP)
+            os.replace(BASELINE_GUARD_TMP, BASELINE_GUARD_PATH)
+            write_baseline_guard_state({"country": country, "token": token})
+    except Exception:
+        BASELINE_GUARD_TMP.unlink(missing_ok=True)
+        # Si le journal a ete publie, conserver la photo pour diagnostic.
+        if not BASELINE_JOURNAL_PATH.exists():
+            BASELINE_GUARD_PATH.unlink(missing_ok=True)
+        raise
+    return token
+
+
+def finish_country_baseline_guard(conn):
+    """Ne libere la protection que si le scan a valide cette operation."""
+    state = baseline_guard_state()
+    if state is None:
+        return False
+    country = state["country"]
+    if country in pending_country_baseline_resets(conn):
+        return False
+    completed = get_meta(conn, f"country_baseline_reset_completed:{country}", "")
+    if completed != state["token"]:
+        # Le reset est commite d'un seul bloc. Sans marqueur "pending"
+        # ni "completed" correspondant, le processus s'est arrete avant
+        # ce commit : il n'y a pas eu de suppression de reference a proteger.
+        # Seule une transaction sans pending depuis ce journal est nettoyee.
+        remove_baseline_guard()
+        print("[INFO] Demande de reference interrompue avant validation ; protection annulee.", flush=True)
+        return False
+    if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        raise RuntimeError("Integrite SQLite incorrecte apres reconstruction")
+    # Un marqueur coherent a ete commite apres le premier scan reussi.
+    remove_baseline_guard()
+    print(f"[OK] Reference {country} reconstruite ; protection temporaire supprimee.", flush=True)
+    return True
+
+
+def reset_country_baseline(conn, country_code):
+    """Prépare la reconstruction des catégories d'un pays, même désactivées.
+
+    Les préférences de surveillance sont conservées. Ce marquage n'efface pas
+    encore les anciens films/séries : leur purge exige un traitement des IDs
+    partagés entre plusieurs pays (à réaliser séparément).
     """
     code = safe_text(country_code).strip().upper()
     if not code:
@@ -2875,17 +3503,18 @@ def reset_country_baseline(conn, country_code):
     rows = conn.execute("""
         SELECT a.kind,a.category_id,a.name
         FROM available_categories a
-        JOIN country_preferences cp
-          ON cp.country_code=a.country_code AND cp.enabled=1
-        JOIN category_preferences p
-          ON p.kind=a.kind AND p.category_id=a.category_id AND p.enabled=1
-        WHERE a.country_code=? AND a.active=1
+        WHERE a.country_code=?
     """, (code,)).fetchall()
 
-    if not rows:
-        return {"categories": 0, "events_deleted": 0}
-
+    # La protection existe avant les premieres DELETE. La connexion appelante
+    # n'a encore effectue aucune ecriture dans cette requete HTTP.
+    protect_country_baseline(conn, code)
     now = iso_now()
+    # Le reset concerne TOUTES les catégories du pays. Le marqueur pays
+    # subsiste même si une catégorie est actuellement désactivée.
+    # La purge des lignes s'effectue au premier scan réussi, lorsque les
+    # associations multi-catégories du fournisseur sont connues.
+    set_meta(conn, f"country_baseline_reset_pending:{code}", now)
     conn.executemany("""
         UPDATE category_preferences
         SET baseline_pending=1, updated_at=?
@@ -2918,13 +3547,14 @@ def reset_country_baseline(conn, country_code):
 
     set_meta(conn, "last_manual_baseline_country", code)
     set_meta(conn, "last_manual_baseline_requested_at", now)
+    # Ne pas effacer ce marqueur lorsqu'un ancien scan avait deja reussi.
+    set_meta(conn, f"country_baseline_reset_completed:{code}", "")
     conn.commit()
     return {"categories": len(rows), "events_deleted": len(event_keys)}
 
 
 def save_category_settings(conn, form):
     now = iso_now()
-    save_backup_settings(conn, form)
     _, scan_schedule_changed = save_scan_settings(conn, form)
     _, email_schedule_changed = save_email_settings(conn, form)
     selected_countries = set(form.get("countries", []))
@@ -3070,9 +3700,17 @@ def fetch_items_global_or_by_category(action, category_map):
         data = api(action, category_id=cid)
         if isinstance(data, list):
             for item in data:
+                if not isinstance(item, dict):
+                    continue
                 iid = safe_text(item.get("stream_id") or item.get("series_id") or item.get("id"))
-                if iid:
-                    merged[iid] = item
+                if not iid:
+                    continue
+                category_ids = item_category_ids(item) | {safe_text(cid)}
+                if iid in merged:
+                    category_ids |= item_category_ids(merged[iid])
+                normalized = dict(item)
+                normalized["category_ids"] = sorted(category_ids)
+                merged[iid] = normalized
         time.sleep(0.15)
     return list(merged.values())
 
@@ -3134,7 +3772,7 @@ def sync_categories(conn, kind, current_map, category_baseline, now, provider_id
             old_name = safe_text(row["name"])
             was_active = int(row["active"]) == 1
 
-            if old_name != name and was_active:
+            if old_name != name and was_active and cid not in baseline_pending_ids:
                 label = "Catégorie Films renommée" if kind == "vod" else "Catégorie Séries renommée"
                 add_event(
                     conn,
@@ -3510,11 +4148,51 @@ def sync_once():
                 pending_vod_baselines = pending_baseline_category_ids(conn, "vod")
                 pending_series_baselines = pending_baseline_category_ids(conn, "series")
 
-                vod_all = fetch_items_global_or_by_category("get_vod_streams", selected_vod)
-                series_all = fetch_items_global_or_by_category("get_series", selected_series)
+                resetting_countries = pending_country_baseline_resets(conn)
+                if resetting_countries:
+                    fetch_vod_map = {
+                        safe_text(x.get("category_id")): safe_text(x.get("category_name") or x.get("name"))
+                        for x in vod_categories if safe_text(x.get("category_id"))
+                    }
+                    fetch_series_map = {
+                        safe_text(x.get("category_id")): safe_text(x.get("category_name") or x.get("name"))
+                        for x in series_categories if safe_text(x.get("category_id"))
+                    }
+                else:
+                    fetch_vod_map = selected_vod
+                    fetch_series_map = selected_series
+                vod_all = fetch_items_global_or_by_category("get_vod_streams", fetch_vod_map)
+                series_all = fetch_items_global_or_by_category("get_series", fetch_series_map)
 
+                if resetting_countries:
+                    if (selected_vod and not vod_all) or (selected_series and not series_all):
+                        raise RuntimeError(
+                            "Recréation de référence reportée : catalogue fournisseur vide ou incomplet"
+                        )
                 vod_items = [x for x in vod_all if item_category_ids(x) & set(selected_vod.keys())]
                 series_items = [x for x in series_all if item_category_ids(x) & set(selected_series.keys())]
+
+                if resetting_countries:
+                    reset_stats, protected_shared_ids = purge_country_reference_for_scan(
+                        conn, resetting_countries, vod_all, series_all
+                    )
+                else:
+                    protected_shared_ids = {"vod": set(), "series": set()}
+                if resetting_countries:
+                    for kind, current in (("vod", selected_vod), ("series", selected_series)):
+                        reset_ids = {
+                            safe_text(r["category_id"])
+                            for r in conn.execute(
+                                "SELECT category_id FROM available_categories WHERE kind=? AND country_code IN (" +
+                                ",".join("?" for _ in resetting_countries) + ")",
+                                (kind, *sorted(resetting_countries)),
+                            )
+                        }
+                        if kind == "vod":
+                            pending_vod_baselines |= reset_ids & set(current)
+                        else:
+                            pending_series_baselines |= reset_ids & set(current)
+                    print(f"[OK] Anciennes références purgées : {reset_stats}", flush=True)
 
                 sync_categories(
                     conn, "vod", selected_vod, category_baseline, now,
@@ -3872,6 +4550,12 @@ def sync_once():
                 # ajouts seront donc de vraies nouveautés.
                 clear_pending_category_baselines(conn, "vod", pending_vod_baselines)
                 clear_pending_category_baselines(conn, "series", pending_series_baselines)
+                for code in resetting_countries:
+                    conn.execute("DELETE FROM meta WHERE key=?", (f"country_baseline_reset_pending:{code}",))
+                    state = baseline_guard_state()
+                    if state and state["country"] == code:
+                        # Commit atomique avec les donnees de reference recalculees.
+                        set_meta(conn, f"country_baseline_reset_completed:{code}", state["token"])
 
                 # Suppressions confirmées après N scans consécutifs. Pendant le
                 # tout premier scan d'une catégorie nouvellement activée, on ne
@@ -3930,6 +4614,13 @@ def sync_once():
                 )
                 conn.commit()
 
+                # Le scan ET ses commits ont reussi. Si le nettoyage echoue,
+                # le journal et la copie demeurent pour une nouvelle tentative.
+                try:
+                    finish_country_baseline_guard(conn)
+                except Exception as guard_error:
+                    print(f"[ALERTE] Nettoyage protection reference differe : {guard_error}", flush=True)
+
                 # Tous les événements réellement créés pendant CE scan.
                 new_events = conn.execute("""
                     SELECT * FROM events
@@ -3949,6 +4640,19 @@ def sync_once():
                 )
 
             except Exception as e:
+                # Une corruption attestee lors d'un scan necessite un retour
+                # arriere HORS du processus (toutes les connexions fermees).
+                # Jamais pour une erreur de reseau ou un simple scan incomplet.
+                if isinstance(e, sqlite3.DatabaseError) and baseline_guard_state() is not None:
+                    try:
+                        corrupted = baseline_integrity_is_broken()
+                    except Exception as check_error:
+                        corrupted = False
+                        print(f"[ALERTE] Controle corruption non concluant : {check_error}", flush=True)
+                    if corrupted:
+                        print("[ALERTE] Corruption de reference detectee ; "
+                              "redemarrage du processus pour recuperation hors ligne.", flush=True)
+                        os._exit(1)
                 message = f"{type(e).__name__}: {e}"
                 add_scan_error(scan_errors, message)
                 publish_watcher_errors(scan_errors)
@@ -4241,8 +4945,9 @@ def tmdb_poster_for_item(kind, item_id, language="fr"):
     return {"ok":True,"status":"found" if url else "missing","poster_url":url,"cached":False}
 
 
-def render_page(days):
+def render_page(days, view="dashboard"):
     days = days if days in (1, 7, 30) else 1
+    view = view if view in ("dashboard", "news", "settings", "backups") else "dashboard"
 
     # Les périodes suivent les jours civils locaux : aujourd'hui = depuis 00:00,
     # 7 jours = aujourd'hui + les 6 jours précédents, 30 jours = aujourd'hui
@@ -4422,7 +5127,57 @@ def render_page(days):
             tabs = ''.join(tabs_parts)
             body = ''.join(panels)
 
-        return f'''
+        markup = f'''
+<div id="baselineConfirmModal" class="modal baseline-confirm-modal" aria-hidden="true">
+  <div class="modal-card baseline-confirm-card" role="dialog" aria-modal="true" aria-labelledby="baselineConfirmTitle" aria-describedby="baselineConfirmDescription" tabindex="-1">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">{L("Confirmation", "Confirmation")}</div>
+        <h2 id="baselineConfirmTitle">↺ {L("Recréer la référence du catalogue", "Rebuild catalogue baseline")}</h2>
+      </div>
+      <button type="button" class="modal-close" id="baselineConfirmClose" aria-label="{L("Fermer", "Close")}">×</button>
+    </div>
+    <div class="baseline-confirm-content" id="baselineConfirmDescription">
+      <div class="baseline-confirm-caption">{L("Zone concernée", "Selected zone")}</div>
+      <div class="baseline-confirm-country" id="baselineConfirmCountry"></div>
+      <div class="baseline-confirm-warning" role="note">
+        <strong><span class="baseline-confirm-icon">⚠️</span> {L("Attention : cette action réinitialise la référence.", "Warning: this action resets the baseline.")}</strong>
+        <p>{L("Toute l’ancienne référence de ce pays sera effacée : films, séries, épisodes et historique, y compris les catégories décochées. Les cases de surveillance resteront inchangées.", "The entire previous country baseline will be cleared: movies, series, episodes and history, including unchecked categories. Monitoring selections will remain unchanged.")}</p>
+        <p>{L("Un scan sera lancé automatiquement ; seules les catégories surveillées constitueront la nouvelle référence, sans faux ajouts. Les autres pays seront conservés.", "An automatic scan will start; only monitored categories will form the new baseline, without false additions. Other countries will be preserved.")}</p>
+        <p>{L("Avant cette opération, pensez à effectuer une sauvegarde manuelle et à en télécharger une copie sur votre ordinateur.", "Before this operation, consider creating a manual backup and downloading a copy to your computer.")}</p>
+      </div>
+    </div>
+    <div class="baseline-confirm-actions">
+      <button type="button" class="secondary-btn" id="baselineConfirmCancel">{L("Annuler", "Cancel")}</button>
+      <button type="button" class="baseline-confirm-submit" id="baselineConfirmSubmit">{L("Recréer la référence", "Rebuild baseline")}</button>
+    </div>
+  </div>
+</div>
+<div id="restoreConfirmModal" class="modal baseline-confirm-modal" aria-hidden="true">
+  <div class="modal-card baseline-confirm-card" role="dialog" aria-modal="true" aria-labelledby="restoreConfirmTitle" aria-describedby="restoreConfirmDescription" tabindex="-1">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow">{L("Confirmation", "Confirmation")}</div>
+        <h2 id="restoreConfirmTitle">↩️ {L("Confirmer la restauration", "Confirm restoration")}</h2>
+      </div>
+      <button type="button" class="modal-close" id="restoreConfirmClose" aria-label="{L("Fermer", "Close")}">×</button>
+    </div>
+    <div class="baseline-confirm-content" id="restoreConfirmDescription">
+      <div class="baseline-confirm-caption">{L("Sauvegarde sélectionnée", "Selected backup")}</div>
+      <div class="baseline-confirm-country" id="restoreConfirmFilename"></div>
+      <div class="baseline-confirm-warning" role="note">
+        <strong><span class="baseline-confirm-icon">⚠️</span> {L("Attention : la base actuelle sera remplacée.", "Warning: the current database will be replaced.")}</strong>
+        <p>{L("Une sauvegarde technique temporaire protège la base actuelle jusqu’à la validation de la restauration.", "A temporary technical backup protects the current database until restoration is validated.")}</p>
+        <p>{L("L’application redémarrera automatiquement après la préparation de la restauration.", "The application will restart automatically after the restoration is prepared.")}</p>
+        <p>{L("Avant cette opération, pensez à effectuer une sauvegarde manuelle et à en télécharger une copie sur votre ordinateur.", "Before this operation, consider creating a manual backup and downloading a copy to your computer.")}</p>
+      </div>
+    </div>
+    <div class="baseline-confirm-actions">
+      <button type="button" class="secondary-btn" id="restoreConfirmCancel">{L("Annuler", "Cancel")}</button>
+      <button type="button" class="baseline-confirm-submit" id="restoreConfirmSubmit">{L("Confirmer la restauration", "Confirm restoration")}</button>
+    </div>
+  </div>
+</div>
 <div id="settingsModal" class="modal xwn-settings-page" aria-hidden="true">
   <div class="modal-card">
     <div class="modal-head">
@@ -4434,10 +5189,10 @@ def render_page(days):
       <div class="settings-tools">
         <input id="categorySearch" class="settings-search" type="search" placeholder="{L("Rechercher une catégorie…", "Search a category…")}" autocomplete="off">
         <div class="settings-hint">{L("Coche un pays puis les catégories VOD/Séries à surveiller.", "Select a country, then the VOD/Series categories to monitor.")}</div>
-        <div class="baseline-warning">⚠️ {L(
-            "Attention : « Recréer la référence » efface les nouveautés déjà mémorisées pour les catégories surveillées de cette zone. Au prochain scan, le catalogue courant deviendra la nouvelle référence.",
-            "Warning: ‘Rebuild baseline’ clears the remembered changes for the monitored categories in this zone. On the next scan, the current catalogue will become the new baseline."
-        )}</div>
+        <div class="baseline-warning">⚠️ <strong>{L("Attention :", "Warning:")}</strong> <span>{L(
+            "« Recréer la référence » efface l’ancienne référence du pays, y compris les catégories non surveillées. Les choix de surveillance restent inchangés.",
+            "‘Rebuild baseline’ clears the country’s previous baseline, including unmonitored categories. Monitoring selections stay unchanged."
+        )}</span></div>
       </div>
       <div class="settings-layout">
         <aside class="country-tabs">{tabs}</aside>
@@ -4478,7 +5233,7 @@ def render_page(days):
       <section class="backup-settings">
         <div class="backup-settings-head">
           <div>
-            <div class="eyebrow">{L("Base de données", "Database")}</div>
+
             <h3>💾 {L("Sauvegarde automatique", "Automatic backup")}</h3>
           </div>
         </div>
@@ -4504,13 +5259,45 @@ def render_page(days):
             <div class="backup-keep"><input type="number" name="backup_keep" min="1" max="365" value="{backup_settings["keep"]}"><span>{L("sauvegardes", "backups")}</span></div>
           </label>
         </div>
-        <div class="backup-info" id="backupSettingsInfo">
-          {L("Dernière sauvegarde", "Latest backup")} : <strong class="system-value" id="backupSettingsDetail">{html.escape(backup["detail"])}</strong> ·
-          {L("Taille", "Size")} : <strong class="system-value" id="backupSettingsLatestSize">{html.escape(backup["latest_size"])}</strong> ·
-          <span class="system-value" id="backupSettingsCount">{html.escape(str(backup["count"]))}</span> {L("fichier(s) conservé(s)", "file(s) kept")} ·
-          {L("Total", "Total")} : <strong class="system-value" id="backupSettingsTotalSize">{html.escape(backup["total_size"])}</strong>.
-          {L("La sauvegarde utilise la fonction native SQLite, compatible avec le mode WAL.", "Backups use SQLite’s native backup function and are compatible with WAL mode.")}
+
+      </section>
+      <section class="backup-settings" id="backupDownloadPanel">
+        <div class="backup-settings-head">
+          <div>
+
+            <h3>⬇️ {L("Sauvegardes manuelles et téléchargement", "Manual backups and download")}</h3>
+          </div>
         </div>
+        <div class="backup-grid">
+          <button type="button" class="email-test-btn" id="runBackupSettings">{L("Sauvegarder maintenant", "Back up now")}</button>
+          <label><span>{L("Sauvegarde à télécharger", "Backup to download")}</span>
+            <select id="backupDownloadFile"><option value="">{L("Chargement des sauvegardes...", "Loading backups...")}</option></select>
+          </label>
+          <button type="button" class="email-test-btn" id="backupDownloadBtn">{L("Télécharger la sauvegarde", "Download backup")}</button>
+        </div>
+        <p class="backup-info">{L("Les 10 dernières sauvegardes manuelles sont conservées automatiquement, séparément des sauvegardes automatiques. Le téléchargement crée une copie sur votre ordinateur, sans supprimer le fichier du serveur.", "The 10 most recent manual backups are automatically retained separately from automatic backups. Downloading creates a copy on your computer without removing the server file.")}</p>
+      </section>
+      <section class="backup-settings" id="restorePanel">
+        <div class="backup-settings-head">
+          <div>
+
+            <h3>↩️ {L("Restaurer une sauvegarde", "Restore a backup")}</h3>
+          </div>
+        </div>
+        <p class="backup-info">{L("La restauration remplace les pays, cases cochees, references, historiques et parametres SQLite par ceux de la sauvegarde. Les identifiants .env ne changent pas.", "Restoration replaces SQLite country settings, category choices, baselines, history and preferences. .env credentials remain unchanged.")}</p>
+        <div class="backup-grid">
+          <label><span>{L("Sauvegarde du serveur", "Server backup")}</span>
+            <select id="restoreServerFile"><option value="">{L("Chargement des sauvegardes...", "Loading backups...")}</option></select>
+          </label>
+          <label><span>{L("Fichier depuis le PC", "File from computer")}</span>
+            <input id="restorePcFile" type="file" accept=".sqlite3,.db,.sqlite">
+          </label>
+        </div>
+        <div class="backup-grid" style="margin-top:12px">
+          <button type="button" class="email-test-btn" id="restorePrepareBtn">{L("Restaurer maintenant", "Restore now")}</button>
+        </div>
+        <p class="backup-info" id="restoreResult" role="status">{L("Aucune restauration lancee.", "No restore started.")}</p>
+        <p class="backup-info">{L("L’application redémarre automatiquement après préparation. Une sauvegarde technique temporaire protège la base jusqu’à validation.", "The application restarts automatically after preparation. A temporary technical backup protects the database until validation.")}</p>
       </section>
       <section class="email-settings">
         <div class="email-settings-head">
@@ -4598,6 +5385,26 @@ def render_page(days):
     </form>
   </div>
 </div>'''
+        # The three backup sections are independent from countries, scans and email.
+        first = markup.index('      <section class="backup-settings">')
+        last = markup.index('      <section class="email-settings">', first)
+        backup_sections = markup[first:last]
+        markup = markup[:first] + markup[last:]
+        backup_page = f'''
+<div id="backupModal" class="modal xwn-settings-page" aria-hidden="true">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div><h2>🗄️ {L("Base de données", "Database")}</h2></div>
+    </div>
+    <form method="post" action="/backup/settings" id="backupForm">
+      {backup_sections}
+      <div class="modal-actions">
+        <button type="submit" class="save-btn">{L("Enregistrer", "Save")}</button>
+      </div>
+    </form>
+  </div>
+</div>'''
+        return markup + backup_page
 
 
     grouped = {}
@@ -4632,11 +5439,11 @@ def render_page(days):
         "episode": ("episode", "▶️"),
         "vod_category": ("categorie", "🗂️"),
         "series_category": ("categorie", "🗂️"),
-        "movie_removed": ("suppression", "❌"),
-        "series_removed": ("suppression", "❌"),
+        "movie_removed": ("suppression", "🗑️"),
+        "series_removed": ("suppression", "🗑️"),
         "episode_removed": ("suppression", "🗑️"),
-        "vod_category_removed": ("suppression", "❌"),
-        "series_category_removed": ("suppression", "❌"),
+        "vod_category_removed": ("suppression", "🗑️"),
+        "series_category_removed": ("suppression", "🗑️"),
         "vod_category_renamed": ("renommage", "✏️"),
         "series_category_renamed": ("renommage", "✏️"),
     }
@@ -5282,7 +6089,6 @@ def render_page(days):
     }} catch (_) {{}}
 }})();
 </script>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&amp;display=swap">
 <style>
 :root {{
     color-scheme: dark;
@@ -5407,7 +6213,7 @@ def render_page(days):
     --email-events-text: #c9d6e7;
 }}
 * {{ box-sizing: border-box; }}
-html {{ scroll-behavior: smooth; }}
+html {{ scroll-behavior: smooth; scrollbar-gutter: stable; }}
 body {{
     margin: 0;
     background:
@@ -5453,8 +6259,10 @@ h1 {{
 
 .toast-stack {{
     position:fixed;
-    top:18px;
-    right:18px;
+    top:50%;
+    left:50%;
+    right:auto;
+    transform:translate(-50%, -50%);
     z-index:20000;
     display:flex;
     flex-direction:column;
@@ -5490,6 +6298,30 @@ h1 {{
     background:var(--danger-panel);
     color:var(--danger-text);
 }}
+/* Fenetre de suivi: independante du layout des Parametres. */
+.xwn-operation-backdrop {{
+    position:fixed; inset:0; z-index:25000;
+    display:none; align-items:center; justify-content:center;
+    padding:20px; background:rgba(4,8,15,.74);
+}}
+.xwn-operation-backdrop.open {{ display:flex; }}
+.xwn-operation-card {{
+    width:min(480px, 100%); background:var(--panel-2); color:var(--text);
+    border:1px solid var(--line); border-radius:16px;
+    padding:26px; box-shadow:var(--modal-shadow); text-align:center;
+}}
+.xwn-operation-card h2 {{ margin:0 0 16px; font-size:21px; }}
+.xwn-operation-message {{ line-height:1.55; font-size:14px; white-space:pre-line; }}
+.xwn-operation-spinner {{
+    display:block; margin:4px auto 18px; width:34px; height:34px;
+    border:3px solid var(--line); border-top-color:var(--good-text);
+    border-radius:50%; animation:xwn-progress-spin .85s linear infinite;
+}}
+@keyframes xwn-progress-spin {{ to {{ transform:rotate(360deg); }} }}
+.xwn-operation-card.done .xwn-operation-spinner {{ display:none; }}
+.xwn-operation-close {{ margin-top:20px; }}
+.xwn-operation-close[hidden] {{ display:none; }}
+html {{ scrollbar-gutter:stable; overflow-anchor:none; }}
 .hero-sub {{
     color: var(--muted);
     font-size: 13px;
@@ -5940,6 +6772,29 @@ code {{
 }}
 
 
+/* Confirmation de reconstruction - indépendante de la mise en page Paramètres. */
+.baseline-confirm-modal {{ z-index: 11000; }}
+.baseline-confirm-modal.open {{ display: flex; }}
+.baseline-confirm-modal .baseline-confirm-card {{
+    width: min(540px, 94vw); max-height: 90vh; overflow-y: auto;
+    background: linear-gradient(180deg, #375771 0%, #2d4b65 100%);
+    border: 1px solid #82a0b6; color: #f0f6fa;
+}}
+.baseline-confirm-modal .modal-head {{ background: linear-gradient(180deg, #44647f 0%, #35556f 100%); }}
+.baseline-confirm-modal .modal-head h2 {{ font-size: 19px; line-height: 1.3; }}
+.baseline-confirm-content {{ padding: 22px 24px 12px; }}
+.baseline-confirm-caption {{ color: #c5d9e8; font-size: 12px; letter-spacing: .06em; text-transform: uppercase; }}
+.baseline-confirm-country {{ font-size: 21px; font-weight: 750; margin: 6px 0 18px; overflow-wrap: anywhere; }}
+.baseline-confirm-warning {{ border: 2px solid #ff5964; border-radius: 10px; background: #31516c; color: #ff3030; padding: 14px 16px; line-height: 1.5; }}
+.baseline-confirm-warning p {{ margin: 9px 0 0; font-size: 14px; color: #E8F1F8; }}
+.baseline-confirm-icon {{ color: initial; }}
+.baseline-confirm-actions {{ display: flex; justify-content: flex-end; gap: 10px; padding: 16px 24px 22px; flex-wrap: wrap; }}
+.baseline-confirm-actions button {{ cursor: pointer; min-height: 40px; padding: 9px 15px; border-radius: 9px; font-weight: 700; }}
+.baseline-confirm-submit {{ color: #f8fafc; background: #315d7c; border: 1px solid #9db8cb; }}
+.baseline-confirm-submit:hover {{ background: #47728f; }}
+.baseline-confirm-modal :focus-visible {{ outline: 2px solid #e4f2ff; outline-offset: 3px; }}
+@media (max-width: 600px) {{ .baseline-confirm-actions button {{ flex: 1 1 auto; }} }}
+
 /* --- Paramètres Pays / Catégories --- */
 .modal {{ position:fixed; inset:0; background:var(--overlay); display:none; align-items:center; justify-content:center; padding:20px; z-index:9999; }}
 .modal.open {{ display:flex; }}
@@ -5954,14 +6809,15 @@ code {{
 .baseline-warning {{
     margin-top:9px;
     padding:9px 11px;
-    border:1px solid var(--baseline-warning-border);
+    border:2px solid #FF5964;
     border-radius:9px;
-    background:var(--baseline-warning-bg);
-    color:var(--baseline-warning-text);
+    background:#31516C;
+    color:#E8F1F8;
     font-size:12px;
     font-weight:700;
     line-height:1.45;
 }}
+.baseline-warning strong {{ color: #FF3030; }}
 .settings-layout {{ display:grid; grid-template-columns:220px 1fr; min-height:460px; overflow:hidden; flex:0 0 auto; }}
 .country-tabs {{ padding:10px; border-right:1px solid var(--settings-line); overflow:auto; background:var(--settings-alt); }}
 .country-tab {{ width:100%; display:flex; justify-content:space-between; gap:8px; border:0; background:transparent; color:var(--country-tab-text); padding:10px 11px; border-radius:9px; cursor:pointer; text-align:left; }}
@@ -6019,12 +6875,12 @@ code {{
 .backup-settings-head {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; flex-wrap:wrap; }}
 .backup-settings-head h3 {{ margin:2px 0 0; font-size:17px; }}
 .backup-grid {{ display:grid; grid-template-columns:1.4fr 1fr .8fr 1fr; gap:10px; align-items:end; }}
-.backup-grid label {{ display:flex; flex-direction:column; gap:6px; color:var(--label); font-size:12px; }}
+.backup-grid label {{ display:flex; flex-direction:column; gap:6px; color:var(--label); font-size:13px; }}
 .backup-grid select,.backup-grid input[type="time"],.backup-grid input[type="number"] {{ width:100%; border:1px solid var(--control-border); background:var(--input-bg); color:var(--strong-text); border-radius:9px; padding:9px 10px; }}
 .backup-toggle {{ flex-direction:row !important; align-items:center; gap:9px !important; min-height:39px; padding:9px 10px; border:1px solid var(--control-border-soft); border-radius:9px; background:var(--input-bg); color:var(--toggle-text) !important; }}
 .backup-keep {{ display:flex; align-items:center; gap:7px; }}
 .backup-keep span {{ white-space:nowrap; }}
-.backup-info {{ color:var(--muted-3); font-size:11px; margin-top:10px; line-height:1.5; }}
+.backup-info {{ color:var(--muted-3); font-size:13px; margin-top:10px; line-height:1.5; }}
 .backup-info strong {{ color:var(--info-strong); }}
 .email-settings {{ padding:16px 20px; border-top:1px solid var(--settings-line); background:var(--settings-section-3); }}
 .email-settings-head {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; flex-wrap:wrap; }}
@@ -6426,10 +7282,9 @@ code {{
 
 /* Typographie technique */
 
-/* Police principale */
+/* Police principale locale : pas de chargement externe ni de changement tardif de police. */
 body {{
     font-family:
-        "IBM Plex Sans",
         "Segoe UI",
         Arial,
         sans-serif;
@@ -8013,6 +8868,55 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
 }}
 
 
+/* Sauvegardes : vue indépendante et cohérente avec la palette acier. */
+body[data-xwn-view="backups"] .wrap {{ padding-bottom: 14px !important; }}
+body[data-xwn-view="backups"] .xwn-layout {{ height: calc(100dvh - 28px); min-height: 0; }}
+body[data-xwn-view="backups"] .xwn-main {{ display:flex; flex-direction:column; height:100%; min-height:0; overflow:hidden; padding-bottom:25px; }}
+body[data-xwn-view="backups"] .xwn-main > :not(.hero):not(#backupModal):not(script) {{ display:none !important; }}
+body[data-xwn-view="backups"] .xwn-main > .hero {{ flex:0 0 auto; }}
+body[data-xwn-view="backups"] .hero .xwn-overview-heading,
+body[data-xwn-view="backups"] .hero .quick-status,
+body[data-xwn-view="backups"] .hero .hero-sub {{ display:none !important; }}
+body[data-xwn-view="backups"] .xwn-main .hero-top {{ margin-bottom:18px; }}
+body[data-xwn-view="backups"] #backupModal {{
+    display:flex; position:relative; inset:auto; z-index:auto; width:100%;
+    flex:1 1 0; min-height:0; align-items:stretch; justify-content:stretch;
+    padding:0; margin:0; overflow:hidden; background:transparent;
+    --settings-bg:#304e68; --settings-alt:#2b4963; --settings-section:#33536f;
+    --settings-section-2:#2e4d68; --settings-section-3:#355570;
+    --settings-line:#66869d; --modal-border:#8ca5ba; --control-border:#7190a6;
+    --control-border-soft:#57778e; --input-bg:#243f59; --label:#e3edf6;
+    --button-bg:#294762; --button-hover:#3c617f; --info-strong:#f0f6fa;
+}}
+body[data-xwn-view="backups"] #backupModal > .modal-card {{
+    width:100%; height:100%; min-height:0; max-height:none; max-width:none;
+    border-radius:14px; background:linear-gradient(180deg,#375771 0%,#2d4b65 100%);
+    border-color:#82a0b6; box-shadow:inset 0 1px rgba(255,255,255,.10),0 7px 17px rgba(0,0,0,.15);
+}}
+body[data-xwn-view="backups"] #backupModal .modal-head {{ background:linear-gradient(180deg,#44647f 0%,#35556f 100%); }}
+#backupForm {{ display:flex; flex-direction:column; flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding: 0 18px 8px; gap:6px; }}
+body[data-xwn-view="backups"] .backup-grid label {{ color:#e3edf6; }}
+body[data-xwn-view="backups"] .backup-info {{ color:#d5e5ef; }}
+@media (max-width:700px), (max-height:690px) {{
+    body[data-xwn-view="backups"] .xwn-layout {{ height:auto; min-height:calc(100dvh - 28px); }}
+    body[data-xwn-view="backups"] .xwn-main {{ height:auto; overflow:visible; }}
+    body[data-xwn-view="backups"] #backupModal {{ flex:0 0 auto; overflow:visible; min-height:580px; }}
+    body[data-xwn-view="backups"] #backupModal > .modal-card {{ height:auto; min-height:580px; overflow:visible; }}
+    body[data-xwn-view="backups"] #backupForm {{ overflow-y:visible; }}
+}}
+
+/* Stabilite au rechargement : les panneaux internes conservent leur largeur
+   que leur barre de defilement soit visible ou non. */
+#backupForm,
+#settingsForm,
+.country-content,
+.category-list,
+body[data-xwn-view="dashboard"] .xwn-recent-list,
+body[data-xwn-view="news"] .xwn-recent-list,
+body[data-xwn-view="news"] .xwn-full-events {{
+    scrollbar-gutter: stable;
+}}
+
 /* Actions manuelles dans la colonne, statuts superposes sans tasser la langue. */
 .xwn-side-bottom {{
     display: flex;
@@ -8044,10 +8948,150 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
         flex-basis: 250px;
     }}
 }}
+
+/* Lisibilite du tableau de bord - ajustements DEV */
+body[data-xwn-view="dashboard"] .xwn-main .quick-label {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="dashboard"] .xwn-stats-heading span {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="dashboard"] .xwn-recent-row .xwn-recent-name {{
+    font-size: 15px;
+}}
+
+body[data-xwn-view="dashboard"] .xwn-recent-row .xwn-recent-meta {{
+    font-size: 13px;
+}}
+
+
+/* Lisibilite Nouveautes - ajustements DEV */
+body[data-xwn-view="news"] .xwn-media-category-count {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="news"] .xwn-filter-buttons .filter-btn {{
+    font-size: 14px;
+}}
+
+body[data-xwn-view="news"] .xwn-filter-label {{
+    font-size: 14px;
+}}
+
+body[data-xwn-view="news"] .xwn-episode-search-caption {{
+    font-size: 12px;
+}}
+
+body[data-xwn-view="news"] .search {{
+    font-size: 14px;
+}}
+
+body[data-xwn-view="news"] .search::placeholder {{
+    color: #b9d1e4;
+    opacity: 1;
+}}
+
+
+/* Lisibilite Parametres - ajustements DEV */
+body[data-xwn-view="settings"] .settings-hint {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="settings"] .baseline-warning {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="settings"] .mini-select {{
+    font-size: 12px;
+}}
+
+body[data-xwn-view="settings"] .scan-grid label,
+body[data-xwn-view="settings"] .backup-grid label,
+body[data-xwn-view="settings"] .email-grid label {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="settings"] .scan-info,
+body[data-xwn-view="settings"] .backup-info,
+body[data-xwn-view="settings"] .email-info {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="settings"] .email-events {{
+    font-size: 13px;
+}}
+
+body[data-xwn-view="settings"] .settings-search {{
+    font-size: 14px;
+}}
+
+body[data-xwn-view="settings"] .settings-search::placeholder {{
+    color: #b9d1e4;
+    opacity: 1;
+}}
+
+
+/* Lisibilite indicateurs API et sauvegarde - DEV */
+.xwn-main .hero-actions .xwn-status-stack .status-pill {{
+    font-size: 14px;
+}}
+
+
+/* Icone persistante du scan - DEV */
+.scan-now-btn::before {{
+    content: "";
+    display: inline-block;
+    width: 15px;
+    height: 15px;
+    margin-right: 8px;
+    vertical-align: -2px;
+    background-color: currentColor;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 11a8 8 0 0 0-14-5L4 8'/%3E%3Cpath d='M4 4v4h4'/%3E%3Cpath d='M4 13a8 8 0 0 0 14 5l2-2'/%3E%3Cpath d='M16 16h4v4'/%3E%3C/svg%3E") center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 11a8 8 0 0 0-14-5L4 8'/%3E%3Cpath d='M4 4v4h4'/%3E%3Cpath d='M4 13a8 8 0 0 0 14 5l2-2'/%3E%3Cpath d='M16 16h4v4'/%3E%3C/svg%3E") center / contain no-repeat;
+}}
+
+/* Finitions scan et sauvegarde - DEV */
+#runScanQuick::before,
+#runScanNow::before {{
+    content: "";
+    display: inline-block;
+    width: 15px;
+    height: 15px;
+    margin-right: 7px;
+    vertical-align: -2px;
+    background-color: currentColor;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M12 4a8 8 0 0 1 7.7 5.8h-2.1A6 6 0 0 0 7 7.4L9 9H3V3l2.5 2.5A8 8 0 0 1 12 4Zm0 16a8 8 0 0 1-7.7-5.8h2.1A6 6 0 0 0 17 16.6L15 15h6v6l-2.5-2.5A8 8 0 0 1 12 20Z'/%3E%3C/svg%3E") center / contain no-repeat;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M12 4a8 8 0 0 1 7.7 5.8h-2.1A6 6 0 0 0 7 7.4L9 9H3V3l2.5 2.5A8 8 0 0 1 12 4Zm0 16a8 8 0 0 1-7.7-5.8h2.1A6 6 0 0 0 17 16.6L15 15h6v6l-2.5-2.5A8 8 0 0 1 12 20Z'/%3E%3C/svg%3E") center / contain no-repeat;
+}}
+#backupStatusText .backup-status-time {{
+    display: inline-block;
+    margin-left: 20px;
+}}
+
+/* Lisibilite des evenements Nouveautes - DEV */
+body[data-xwn-view="news"] .event-card .event-subtitle {{
+    color: #e0edf7;
+    font-size: 13px;
+}}
+body[data-xwn-view="news"] .event-card .event-meta {{
+    color: #c9deed;
+    font-size: 13px;
+    line-height: 1.45;
+}}
 </style>
 </head>
-<body>
+<body data-xwn-view="{view}">
 <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+<div id="xwnOperation" class="xwn-operation-backdrop" role="dialog" aria-modal="true" aria-labelledby="xwnOperationTitle" aria-hidden="true">
+  <div class="xwn-operation-card" id="xwnOperationCard">
+    <h2 id="xwnOperationTitle"></h2>
+    <span class="xwn-operation-spinner" aria-hidden="true"></span>
+    <div id="xwnOperationMessage" class="xwn-operation-message" role="status" aria-live="polite"></div>
+    <button id="xwnOperationClose" type="button" class="secondary-btn xwn-operation-close" hidden>{L("Fermer", "Close")}</button>
+  </div>
+</div>
 <div id="xwnSynopsisPopup" class="xwn-synopsis-popup" role="status" aria-live="polite" hidden></div>
 <div class="wrap">
 <div class="xwn-layout">
@@ -8067,14 +9111,17 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
 
     <nav class="xwn-side-nav"
          aria-label="{L('Navigation principale', 'Main navigation')}">
-        <a class="xwn-side-link active" href="#xwn-home">
-            <span>⌂</span> {L('Tableau de bord', 'Dashboard')}
+        <a class="xwn-side-link{' active' if view == 'dashboard' else ''}" href="#xwn-home">
+            <span>🏠</span> {L('Tableau de bord', 'Dashboard')}
         </a>
-        <a class="xwn-side-link" href="#events">
-            <span>▣</span> {L('Nouveautés', "What's new")}
+        <a class="xwn-side-link{' active' if view == 'news' else ''}" href="#events">
+            <span>🆕</span> {L('Nouveautés', "What's new")}
         </a>
-        <button type="button" class="xwn-side-link" id="openSettings">
-            <span>⚙</span> {L('Paramètres', 'Settings')}
+        <button type="button" class="xwn-side-link{' active' if view == 'backups' else ''}" id="openBackups">
+            <span>💾</span> {L('Sauvegardes', 'Backups')}
+        </button>
+        <button type="button" class="xwn-side-link{' active' if view == 'settings' else ''}" id="openSettings">
+            <span>⚙️</span> {L('Paramètres', 'Settings')}
         </button>
     </nav>
 
@@ -8083,7 +9130,7 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
             💾 {L('Sauvegarder maintenant', 'Back up now')}
         </button>
         <button type="button" class="xwn-metal-button" id="runScanQuick">
-            ↻ {L('Scanner maintenant', 'Scan now')}
+            {L('Scanner maintenant', 'Scan now')}
         </button>
     </div>
 </aside>
@@ -8095,7 +9142,7 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
     <div class="hero-top">
         <div>
             <div class="eyebrow">Monitoring Xtream · <span id="monitorCountryDisplay">{html.escape(country_display)}</span></div>
-            <h1 class="xwn-page-title">{L("Tableau de bord", "Dashboard")}</h1>
+            <h1 class="xwn-page-title">{L('Nouveautés', "What's new") if view == 'news' else L('Sauvegardes', 'Backups') if view == 'backups' else L('Paramètres', 'Settings') if view == 'settings' else L('Tableau de bord', 'Dashboard')}</h1>
             <div class="hero-sub">{total_changes} {L("changement(s) sur la période sélectionnée", "change(s) in the selected period")}</div>
         </div>
         <div class="hero-actions">
@@ -8106,7 +9153,7 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
                 </div>
                 <div class="status-pill {backup["class"]}" id="backupStatusPill" title="{html.escape(str(backup["count"]))} {L("sauvegarde(s) conservée(s)", "backup(s) kept")}">
                     <span class="status-dot"></span>
-                    <span id="backupStatusText">{html.escape(backup["label"])} · {html.escape(backup["detail"])}</span>
+                    <span id="backupStatusText">{html.escape(backup["label"])} · {html.escape(backup["detail"].split(" ", 1)[0])}<span class="backup-status-time">{html.escape(backup["detail"].split(" ", 1)[1]) if " " in backup["detail"] else ""}</span></span>
                 </div>
             </div>
             <form method="post" action="/language" class="language-switch" title="{L("Langue de l’interface et des emails", "Interface and email language")}">
@@ -8263,9 +9310,10 @@ body[data-xwn-view="settings"] #settingsModal .settings-layout {{
         <b>{L("État de l’application", "Application status")}</b><br>
         {L("Scan automatique", "Automatic scan")} : <span class="system-value" id="scanSystemInterval">{html.escape(interval)}</span> min<br>
         {L("Notifications", "Notifications")} : <span class="system-value" id="notificationSystemStatus">{notif_status}</span><br>
-        {L("Sauvegardes", "Backups")} : <span class="system-value" id="backupSystemCount">{html.escape(str(backup["count"]))}</span> {L("fichiers", "files")} ·
+        {L("Sauvegardes automatiques", "Automatic backups")} : <span class="system-value" id="backupSystemCount">{html.escape(str(backup["count"]))}</span> {L("fichiers", "files")} ·
         <span class="system-value" id="backupSystemTotalSize">{html.escape(backup["total_size"])}</span><br>
-        {L("Base de données", "Database")} : <span class="system-value">{db_size}</span>
+        {L("Sauvegardes manuelles", "Manual backups")} : <span class="system-value" id="backupSystemManualCount">{html.escape(str(backup["manual_count"]))}</span> {L("fichiers", "files")} ·
+        <span class="system-value" id="backupSystemManualTotalSize">{html.escape(backup["manual_total_size"])}</span>
     </div>
 </section>
 
@@ -8318,7 +9366,7 @@ window.addEventListener('DOMContentLoaded', () => {{
     }}
 
     // Conserver les cartes originales dans la liste complète.
-    const originals = [
+    let originals = [
         ...document.querySelectorAll('#events .event-card')
     ];
 
@@ -8499,6 +9547,13 @@ window.addEventListener('DOMContentLoaded', () => {{
         }});
     }});
 
+    // Les événements sont remplacés sans rechargement de page :
+    // reconstruire aussi la source des vignettes du tableau de bord.
+    window.addEventListener('xwn:events-refreshed', () => {{
+        originals = [...document.querySelectorAll('#events .event-card')];
+        updatePreview();
+    }});
+
     updatePreview();
 }});
 
@@ -8515,22 +9570,27 @@ window.addEventListener('DOMContentLoaded', () => {{
     );
     const viewAll = document.getElementById('xwnViewAll');
     const heading = document.querySelector('.xwn-page-title');
+    const backups = document.getElementById('openBackups');
+    const backupPanel = document.getElementById('backupModal');
     const settings = document.getElementById('openSettings');
     const settingsPanel = document.getElementById('settingsModal');
     const returnView = document.getElementById('xwnReturnView');
 
-    if (!full || !dashboard || !news || !settings || !settingsPanel) {{
+    if (!full || !dashboard || !news || !backups || !backupPanel || !settings || !settingsPanel) {{
         console.error('G1.3b.2 : navigation introuvable');
         return;
     }}
 
-    const dashboardTitle = heading?.textContent || '';
+    const dashboardTitle = UI_LANG === 'fr' ? 'Tableau de bord' : 'Dashboard';
     let lastContentView = 'dashboard';
 
     function switchView(view) {{
         const isNews = view === 'news';
         const isSettings = view === 'settings';
-        const wasSettings = document.body.dataset.xwnView === 'settings';
+        const isBackups = view === 'backups';
+        const previousView = document.body.dataset.xwnView;
+        const wasSettings = previousView === 'settings';
+        const wasProtected = previousView === 'settings' || previousView === 'backups';
 
         /* Tableau de bord sur aujourd'hui */
         if (view === 'dashboard') {{
@@ -8551,9 +9611,11 @@ window.addEventListener('DOMContentLoaded', () => {{
         }}
 
 
-        if (!isSettings) lastContentView = view;
+        if (!isSettings && !isBackups) lastContentView = view;
         document.body.dataset.xwnView = view;
         full.open = isNews;
+        backupPanel.classList.toggle('open', isBackups);
+        backupPanel.setAttribute('aria-hidden', isBackups ? 'false' : 'true');
         settingsPanel.classList.toggle('open', isSettings);
         settingsPanel.setAttribute('aria-hidden', isSettings ? 'false' : 'true');
         if (returnView) returnView.value = view;
@@ -8572,7 +9634,9 @@ window.addEventListener('DOMContentLoaded', () => {{
         );
 
         if (heading) {{
-            heading.textContent = isSettings
+            heading.textContent = isBackups
+                ? (document.documentElement.lang === 'en' ? 'Backups' : 'Sauvegardes')
+                : isSettings
                 ? (document.documentElement.lang === 'en'
                     ? 'Settings' : 'Paramètres')
                 : isNews
@@ -8583,6 +9647,7 @@ window.addEventListener('DOMContentLoaded', () => {{
 
         dashboard.classList.toggle('active', view === 'dashboard');
         news.classList.toggle('active', isNews);
+        backups.classList.toggle('active', isBackups);
         settings.classList.toggle('active', isSettings);
 
         dashboard.setAttribute(
@@ -8591,12 +9656,13 @@ window.addEventListener('DOMContentLoaded', () => {{
         news.setAttribute(
             'aria-current', isNews ? 'page' : 'false'
         );
+        backups.setAttribute('aria-current', isBackups ? 'page' : 'false');
         settings.setAttribute(
             'aria-current', isSettings ? 'page' : 'false'
         );
 
-        if (isSettings !== wasSettings) {{
-            window.xwnOnSettingsViewChange?.(isSettings);
+        if ((isSettings || isBackups) !== wasProtected) {{
+            window.xwnOnSettingsViewChange?.(isSettings || isBackups);
         }}
 
         if (isNews) {{
@@ -8625,6 +9691,7 @@ window.addEventListener('DOMContentLoaded', () => {{
         switchView('news');
     }});
 
+    backups.addEventListener('click', () => switchView('backups'));
     settings.addEventListener('click', () => switchView('settings'));
     window.xwnSwitchView = switchView;
     window.xwnLeaveSettings = () => switchView(lastContentView);
@@ -8633,7 +9700,7 @@ window.addEventListener('DOMContentLoaded', () => {{
         window.location.search
     ).get('view');
 
-    switchView(initial === 'news' ? 'news' : initial === 'settings' ? 'settings' : 'dashboard');
+    switchView(initial === 'news' ? 'news' : initial === 'settings' ? 'settings' : initial === 'backups' ? 'backups' : 'dashboard');
 }});
 
 const searchInput = document.getElementById('searchInput');
@@ -8758,7 +9825,7 @@ const TXT = {{
         'Warning: pending notifications will be sent immediately after saving. Continue?'
     ), ensure_ascii=False)},
     rebuildTitle: {json.dumps(L('Recréer la référence pour', 'Rebuild baseline for'), ensure_ascii=False)},
-    rebuildBody1: {json.dumps(L('Les nouveautés actuellement mémorisées pour les catégories surveillées de cette zone seront nettoyées.', 'The changes currently remembered for the monitored categories in this zone will be cleared.'), ensure_ascii=False)},
+    rebuildBody1: {json.dumps(L('Les événements mémorisés pour ce pays seront nettoyés, même pour les catégories décochées.', 'Remembered events for this country will be cleared, including unchecked categories.'), ensure_ascii=False)},
     rebuildBody2: {json.dumps(L('Au prochain scan, le catalogue présent deviendra la nouvelle référence.', 'On the next scan, the current catalogue will become the new baseline.'), ensure_ascii=False)},
     searchPeriod: {json.dumps(L('Recherche sur', 'Search across'), ensure_ascii=False)},
     results: {json.dumps(L('résultats', 'results'), ensure_ascii=False)},
@@ -8768,22 +9835,58 @@ const TXT = {{
     days: {json.dumps(L('jours', 'days'), ensure_ascii=False)}
 }};
 
-const toastStack = document.getElementById('toastStack');
+const xwnOperation = document.getElementById('xwnOperation');
+const xwnOperationCard = document.getElementById('xwnOperationCard');
+const xwnOperationTitle = document.getElementById('xwnOperationTitle');
+const xwnOperationMessage = document.getElementById('xwnOperationMessage');
+const xwnOperationClose = document.getElementById('xwnOperationClose');
+let xwnOperationKind = null;
+let xwnOperationToken = '';
+let xwnOperationCountry = '';
+let xwnOperationLastErrorAt = '';
+let xwnOperationFinishing = false;
+let xwnOperationGeneration = 0;
+
+function showOperation(title, message, kind = 'generic') {{
+    ++xwnOperationGeneration;
+    xwnOperationKind = kind;
+    xwnOperationTitle.textContent = title;
+    xwnOperationMessage.textContent = message;
+    xwnOperationCard.classList.remove('done');
+    xwnOperationClose.hidden = true;
+    xwnOperation.classList.add('open');
+    xwnOperation.setAttribute('aria-hidden', 'false');
+}}
+function setOperationMessage(message) {{
+    xwnOperationMessage.textContent = message;
+}}
+function finishOperation(message, error = false, autoClose = false) {{
+    xwnOperationCard.classList.add('done');
+    xwnOperationMessage.textContent = message;
+    xwnOperationClose.hidden = !error && autoClose;
+    if (autoClose) {{
+        const generation = xwnOperationGeneration;
+        setTimeout(() => {{
+            if (generation === xwnOperationGeneration) hideOperation();
+        }}, 2000);
+    }}
+}}
+function hideOperation() {{
+    xwnOperation.classList.remove('open');
+    xwnOperation.setAttribute('aria-hidden', 'true');
+    xwnOperationKind = null;
+    xwnOperationFinishing = false;
+}}
+xwnOperationClose?.addEventListener('click', hideOperation);
 
 function showToast(message, type = 'success') {{
-    if (!toastStack || !message) return;
-
-    const toast = document.createElement('div');
-    toast.className = 'toast ' + type;
-    toast.textContent = message;
-    toastStack.appendChild(toast);
-
-    requestAnimationFrame(() => toast.classList.add('show'));
-
-    setTimeout(() => {{
-        toast.classList.remove('show');
-        setTimeout(() => toast.remove(), 220);
-    }}, type === 'error' ? 5000 : 3000);
+    if (!message) return;
+    // Ne jamais ecraser le suivi d'une operation longue.
+    if (xwnOperationKind && xwnOperationKind !== 'generic') return;
+    showOperation(type === 'error'
+        ? (UI_LANG === 'fr' ? 'Erreur' : 'Error')
+        : (UI_LANG === 'fr' ? 'Information' : 'Information'), message);
+    finishOperation(message, type === 'error', type !== 'error');
 }}
 
 const sectionFilterMap = {{
@@ -9078,6 +10181,8 @@ function refreshPeriodContent() {{
     noResults = document.getElementById('noResults');
     bindDayControls();
     applyFilters();
+    // Avertir le tableau de bord que les cartes sources ont été remplacées.
+    window.dispatchEvent(new Event('xwn:events-refreshed'));
     if (document.body.dataset.xwnView === 'news') {{
         details.forEach(section => {{
             if (section.style.display !== 'none') section.open = true;
@@ -9243,8 +10348,11 @@ function schedulePageRefresh() {{
     if (pageRefreshTimer) clearTimeout(pageRefreshTimer);
     pageRefreshTimer = null;
     // Les paramètres sont une page à part entière : ne jamais interrompre le formulaire.
-    if (document.body.dataset.xwnView === 'settings') return;
-    pageRefreshTimer = setTimeout(reloadPreservingNewsState, PAGE_REFRESH_MS);
+    if (['settings','backups'].includes(document.body.dataset.xwnView)) return;
+    pageRefreshTimer = setTimeout(async () => {{
+        try {{ await refreshAfterBaselineReset(); }} catch (err) {{ console.warn(err); }}
+        schedulePageRefresh();
+    }}, PAGE_REFRESH_MS);
 }}
 
 // La navigation ne modifie pas les paramètres. Elle suspend simplement le reload.
@@ -9254,7 +10362,8 @@ window.xwnOnSettingsViewChange = (isOpen) => {{
         pageRefreshTimer = null;
     }} else if (refreshAfterScanPending) {{
         refreshAfterScanPending = false;
-        reloadPreservingNewsState();
+        refreshAfterBaselineReset().catch(err => console.warn(err));
+        schedulePageRefresh();
     }} else {{
         schedulePageRefresh();
     }}
@@ -9310,10 +10419,11 @@ if (categorySearch) categorySearch.addEventListener('input', () => {{
 const runBackupNow = document.getElementById('runBackupNow');
 const runScanNow = document.getElementById('runScanNow');
 const runBackupQuick = document.getElementById('runBackupQuick');
+const runBackupSettings = document.getElementById('runBackupSettings');
 const runScanQuick = document.getElementById('runScanQuick');
 
 const scanActionButtons = [runScanNow, runScanQuick].filter(Boolean);
-const backupActionButtons = [runBackupNow, runBackupQuick].filter(Boolean);
+const backupActionButtons = [runBackupNow, runBackupQuick, runBackupSettings].filter(Boolean);
 
 backupActionButtons.forEach(btn => {{
     btn.dataset.idleText = btn.textContent;
@@ -9430,6 +10540,14 @@ async function refreshScanStatus() {{
         if (!response.ok) return;
 
         const status = await response.json();
+        if (!xwnOperationKind && status.baseline?.active && status.baseline.token) {{
+            xwnOperationToken = status.baseline.token;
+            xwnOperationCountry = status.baseline.country;
+            xwnOperationLastErrorAt = status.last_error_at || '';
+            xwnOperationFinishing = false;
+            showOperation((UI_LANG === 'fr' ? 'Recréation de la référence — ' : 'Rebuilding baseline — ') + xwnOperationCountry,
+                UI_LANG === 'fr' ? 'Reconstruction en cours…' : 'Rebuild in progress…', 'baseline');
+        }}
 
         const latestSuccessIso = status.last_success_iso || '';
         const scanJustFinished = latestSuccessIso && latestSuccessIso !== knownLastSuccessIso;
@@ -9440,16 +10558,52 @@ async function refreshScanStatus() {{
 
 applyScanStatus(status, scanJustFinished);
 
-if (scanJustFinished) {{
-
-            // Ne jamais couper une utilisation des paramètres en cours.
-            if (settingsModal && settingsModal.classList.contains('open')) {{
+if (xwnOperationKind === 'baseline') {{
+            if (!xwnOperationToken || xwnOperationCard.classList.contains('done')) return;
+            const baseline = status.baseline || {{}};
+            if (xwnOperationToken && baseline.last_completed_token === xwnOperationToken && !baseline.active) {{
+                if (!xwnOperationFinishing) {{
+                    xwnOperationFinishing = true;
+                    setOperationMessage(UI_LANG === 'fr'
+                        ? 'Référence reconstruite. Actualisation du tableau de bord…'
+                        : 'Baseline rebuilt. Updating dashboard…');
+                    try {{ await refreshAfterBaselineReset(); }} catch (err) {{ console.warn(err); }}
+                    window.xwnSwitchView?.('dashboard');
+                    finishOperation(UI_LANG === 'fr' ? 'Référence recréée avec succès ✓' : 'Baseline rebuilt successfully ✓');
+                    const generation = xwnOperationGeneration;
+                    setTimeout(() => {{ if (generation === xwnOperationGeneration) hideOperation(); }}, 1800);
+                }}
+                return;
+            }}
+            if (baseline.error) {{
+                finishOperation(baseline.error, true);
+                return;
+            }}
+            if (!status.running && status.last_error && status.last_error_at &&
+                status.last_error_at > xwnOperationToken.slice(xwnOperationToken.indexOf(':') + 1) &&
+                status.last_error_at !== xwnOperationLastErrorAt) {{
+                xwnOperationLastErrorAt = status.last_error_at;
+                finishOperation((UI_LANG === 'fr' ? 'Reconstruction interrompue : ' : 'Rebuild interrupted: ') + status.last_error, true);
+                return;
+            }}
+            setOperationMessage(status.running
+                ? (UI_LANG === 'fr' ? 'Scan du fournisseur en cours. Reconstruction de la référence…' : 'Provider scan in progress. Rebuilding baseline…')
+                : (UI_LANG === 'fr' ? 'En attente du scan de reconstruction…' : 'Waiting for the rebuild scan…'));
+            return;
+        }}
+        if (xwnOperationKind === 'scan' && !xwnOperationCard.classList.contains('done')) {{
+            if (!status.running && scanJustFinished) {{
+                finishOperation(UI_LANG === 'fr' ? 'Scan terminé avec succès ✓' : 'Scan completed successfully ✓');
+                setTimeout(hideOperation, 1800);
+            }} else if (!status.running && status.last_error && status.last_error_at !== xwnOperationLastErrorAt) {{
+                finishOperation(status.last_error, true);
+            }}
+        }}
+        if (scanJustFinished) {{
+            if (['settings','backups'].includes(document.body.dataset.xwnView)) {{
                 refreshAfterScanPending = true;
             }} else {{
-                setTimeout(() => {{
-                    reloadPreservingNewsState();
-                }}, 3000);
-                return;
+                try {{ await refreshAfterBaselineReset(); }} catch (err) {{ console.warn(err); }}
             }}
         }}
     }} catch (err) {{
@@ -9458,6 +10612,9 @@ if (scanJustFinished) {{
 }}
 
 async function handleRunScanNow() {{
+    showOperation(UI_LANG === 'fr' ? 'Analyse du catalogue' : 'Catalogue scan',
+        UI_LANG === 'fr' ? 'Démarrage du scan…' : 'Starting scan…', 'scan');
+    xwnOperationLastErrorAt = '';
     scanActionButtons.forEach(btn => {{
         btn.disabled = true;
         btn.textContent = TXT.launching;
@@ -9476,10 +10633,13 @@ async function handleRunScanNow() {{
         }}
 
         applyScanStatus(result.status);
-        showToast(TXT.scanStarted, 'success');
+        xwnOperationLastErrorAt = result.status?.last_error_at || '';
+        setOperationMessage(result.started
+            ? (UI_LANG === 'fr' ? 'Analyse en cours…' : 'Scanning…')
+            : (UI_LANG === 'fr' ? 'Un scan est déjà en cours…' : 'A scan is already running…'));
 
     }} catch (err) {{
-        showToast(`${{TXT.scanFailed}}: ${{err.message || err}}`, 'error');
+        finishOperation(`${{TXT.scanFailed}}: ${{err.message || err}}`, true);
 
         scanActionButtons.forEach(btn => {{
             btn.disabled = false;
@@ -9515,7 +10675,20 @@ function applyBackupStatus(status) {{
     if (systemCount) systemCount.textContent = count;
     if (systemLatestSize) systemLatestSize.textContent = status.latest_size || '—';
     if (systemTotalSize) systemTotalSize.textContent = status.total_size || '—';
-    if (pillText) pillText.textContent = `${{label}} · ${{detail}}`;
+    const manualCount = document.getElementById('backupSystemManualCount');
+    const manualTotalSize = document.getElementById('backupSystemManualTotalSize');
+    if (manualCount) manualCount.textContent = String(status.manual_count ?? 0);
+    if (manualTotalSize) manualTotalSize.textContent = status.manual_total_size || '—';
+    if (pillText) {{
+        const parts = detail.split(/\\s+/);
+        pillText.textContent = `${{label}} · ${{parts[0] || '—'}}`;
+        if (parts.length > 1) {{
+            const time = document.createElement('span');
+            time.className = 'backup-status-time';
+            time.textContent = parts.slice(1).join(' ');
+            pillText.appendChild(time);
+        }}
+    }}
     if (pill) {{
         pill.classList.remove('ok', 'warn', 'error');
         if (status.class) pill.classList.add(status.class);
@@ -9534,9 +10707,8 @@ async function refreshBackupStatus() {{
 }}
 
 async function handleRunBackupNow() {{
-    const ok = confirm(TXT.backupConfirm);
-    if (!ok) return;
-
+    showOperation(UI_LANG === 'fr' ? 'Sauvegarde manuelle' : 'Manual backup',
+        UI_LANG === 'fr' ? 'Création et vérification de la sauvegarde…' : 'Creating and checking the backup…', 'backup');
     backupActionButtons.forEach(btn => {{
         btn.disabled = true;
         btn.textContent = TXT.backingUp;
@@ -9555,22 +10727,24 @@ async function handleRunBackupNow() {{
         }}
 
         applyBackupStatus(result.status);
+        await loadRestoreFiles(result.path ? result.path.split('/').pop() : '');
 
         backupActionButtons.forEach(btn => {{
             btn.textContent = TXT.backupDone;
         }});
-
-        showToast(TXT.backupDone, 'success');
+        finishOperation(UI_LANG === 'fr' ? 'Sauvegarde créée avec succès ✓' : 'Backup created successfully ✓');
+        const generation = xwnOperationGeneration;
+        setTimeout(() => {{ if (generation === xwnOperationGeneration) hideOperation(); }}, 1800);
 
         setTimeout(() => {{
             backupActionButtons.forEach(btn => {{
                 btn.textContent = btn.dataset.idleText;
                 btn.disabled = false;
             }});
-        }}, 1600);
+        }}, 2000);
 
     }} catch (err) {{
-        showToast(`${{TXT.backupImpossible}}: ${{err.message || err}}`, 'error');
+        finishOperation(`${{TXT.backupImpossible}}: ${{err.message || err}}`, true);
 
         backupActionButtons.forEach(btn => {{
             btn.textContent = btn.dataset.idleText;
@@ -9581,10 +10755,206 @@ async function handleRunBackupNow() {{
 
 backupActionButtons.forEach(btn => btn.addEventListener('click', handleRunBackupNow));
 
+// Restoration is staged, then applied during an automatic application restart.
+const restoreSelect = document.getElementById('restoreServerFile');
+const downloadSelect = document.getElementById('backupDownloadFile');
+const downloadBtn = document.getElementById('backupDownloadBtn');
+const restorePcFile = document.getElementById('restorePcFile');
+const restorePrepareBtn = document.getElementById('restorePrepareBtn');
+const restoreResult = document.getElementById('restoreResult');
+async function loadRestoreFiles(preferredName = '') {{
+    if (!restoreSelect && !downloadSelect) return;
+    try {{
+        const response = await fetch('/api/backup/list', {{cache:'no-store'}});
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || 'Backup list unavailable');
+        for (const select of [restoreSelect, downloadSelect]) {{
+            if (!select) continue;
+            const previous = select.value;
+            select.replaceChildren();
+            const start = document.createElement('option');
+            start.value = '';
+            start.textContent = '{L("Choisir une sauvegarde serveur", "Select a server backup")}';
+            select.appendChild(start);
+            for (const item of (result.files || [])) {{
+                const option = document.createElement('option');
+                option.value = item.name;
+                option.textContent = item.name + ' (' + (item.bytes / 1048576).toFixed(1) + ' Mo)';
+                select.appendChild(option);
+            }}
+            if (select === downloadSelect && preferredName &&
+                [...select.options].some(option => option.value === preferredName)) {{
+                select.value = preferredName;
+            }} else if ([...select.options].some(option => option.value === previous)) {{
+                select.value = previous;
+            }}
+        }}
+    }} catch (err) {{
+        if (restoreResult) restoreResult.textContent = String(err);
+    }}
+}}
+if (downloadBtn) downloadBtn.addEventListener('click', () => {{
+    if (!downloadSelect || !downloadSelect.value) {{
+        showToast('{L("Sélectionnez une sauvegarde à télécharger.", "Select a backup to download.")}', 'error');
+        return;
+    }}
+    // La navigation déclenche un téléchargement natif sans lire le fichier en JS.
+    const link = document.createElement('a');
+    link.href = '/api/backup/download?name=' + encodeURIComponent(downloadSelect.value);
+    link.download = downloadSelect.value;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+}});
+if (restoreSelect) loadRestoreFiles();
+if (restorePcFile) restorePcFile.addEventListener('change', () => {{
+    if (restorePcFile.files.length && restoreSelect) restoreSelect.value = '';
+}});
+if (restoreSelect) restoreSelect.addEventListener('change', () => {{
+    if (restoreSelect.value && restorePcFile) restorePcFile.value = '';
+}});
+// Confirmation de restauration : même présentation et navigation que la référence.
+const restoreConfirmModal = document.getElementById('restoreConfirmModal');
+if (restoreConfirmModal) document.body.appendChild(restoreConfirmModal);
+const restoreConfirmFilename = document.getElementById('restoreConfirmFilename');
+const restoreConfirmCancel = document.getElementById('restoreConfirmCancel');
+const restoreConfirmClose = document.getElementById('restoreConfirmClose');
+const restoreConfirmSubmit = document.getElementById('restoreConfirmSubmit');
+let restoreConfirmResolve = null;
+let restoreConfirmPreviousFocus = null;
+
+function finishRestoreConfirmation(approved) {{
+    if (!restoreConfirmModal || !restoreConfirmResolve) return;
+    restoreConfirmModal.classList.remove('open');
+    restoreConfirmModal.setAttribute('aria-hidden', 'true');
+    const resolve = restoreConfirmResolve;
+    restoreConfirmResolve = null;
+    if (restoreConfirmPreviousFocus && restoreConfirmPreviousFocus.isConnected) {{
+        restoreConfirmPreviousFocus.focus();
+    }}
+    resolve(approved);
+}}
+
+function askRestoreConfirmation(filename) {{
+    if (!restoreConfirmModal || restoreConfirmResolve) return Promise.resolve(false);
+    restoreConfirmPreviousFocus = document.activeElement;
+    restoreConfirmFilename.textContent = filename;
+    restoreConfirmModal.setAttribute('aria-hidden', 'false');
+    restoreConfirmModal.classList.add('open');
+    restoreConfirmCancel.focus();
+    return new Promise(resolve => {{ restoreConfirmResolve = resolve; }});
+}}
+
+if (restoreConfirmCancel) restoreConfirmCancel.addEventListener('click', () => finishRestoreConfirmation(false));
+if (restoreConfirmClose) restoreConfirmClose.addEventListener('click', () => finishRestoreConfirmation(false));
+if (restoreConfirmSubmit) restoreConfirmSubmit.addEventListener('click', () => finishRestoreConfirmation(true));
+if (restoreConfirmModal) {{
+    restoreConfirmModal.addEventListener('click', event => {{
+        if (event.target === restoreConfirmModal) finishRestoreConfirmation(false);
+    }});
+    document.addEventListener('keydown', event => {{
+        if (!restoreConfirmModal.classList.contains('open')) return;
+        if (event.key === 'Escape') {{
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            finishRestoreConfirmation(false);
+        }} else if (event.key === 'Tab') {{
+            const elements = [...restoreConfirmModal.querySelectorAll('button:not(:disabled)')];
+            if (!elements.length) return;
+            const first = elements[0];
+            const last = elements[elements.length - 1];
+            if (event.shiftKey && document.activeElement === first) {{
+                event.preventDefault(); last.focus();
+            }} else if (!event.shiftKey && document.activeElement === last) {{
+                event.preventDefault(); first.focus();
+            }}
+        }}
+    }}, true);
+}}
+
+if (restorePrepareBtn) restorePrepareBtn.addEventListener('click', async () => {{
+    const fromPc = restorePcFile && restorePcFile.files.length > 0;
+    if (!fromPc && !restoreSelect.value) return;
+    const selectedFilename = fromPc ? restorePcFile.files[0].name : restoreSelect.value;
+    restorePrepareBtn.disabled = true;
+    restoreResult.textContent = '{L("Vérification de la sauvegarde en cours…", "Checking backup integrity…")}';
+    try {{
+        let checkResponse;
+        if (fromPc) {{
+            const checkForm = new FormData();
+            checkForm.append('file', restorePcFile.files[0]);
+            checkResponse = await fetch('/backup/restore/check-upload', {{
+                method:'POST', headers:{{'X-Restore-Request':'1'}}, body:checkForm
+            }});
+        }} else {{
+            checkResponse = await fetch('/api/backup/check?name=' + encodeURIComponent(restoreSelect.value), {{cache:'no-store'}});
+        }}
+        const checkResult = await checkResponse.json();
+        if (!checkResponse.ok || !checkResult.ok) {{
+            throw new Error(checkResult.error || '{L("Sauvegarde invalide.", "Invalid backup.")}');
+        }}
+    }} catch (err) {{
+        restoreResult.textContent = String(err.message || err);
+        restorePrepareBtn.disabled = false;
+        return;
+    }}
+    restoreResult.textContent = '';
+    if (!await askRestoreConfirmation(selectedFilename)) {{
+        restorePrepareBtn.disabled = false;
+        return;
+    }}
+    showOperation(UI_LANG === 'fr' ? 'Restauration de la sauvegarde' : 'Restoring backup',
+        UI_LANG === 'fr' ? 'Préparation et vérification de la restauration…' : 'Preparing and checking restoration…', 'restore');
+    let restoreAccepted = false;
+    try {{
+        let body, headers = {{'X-Restore-Request':'1'}};
+        if (fromPc) {{
+            body = new FormData();
+            body.append('file', restorePcFile.files[0]);
+        }} else {{
+            body = new URLSearchParams({{name:restoreSelect.value}});
+            headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        }}
+        const res = await fetch(fromPc ? '/backup/restore/upload' : '/backup/restore/prepare', {{method:'POST', headers, body}});
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Restore failed');
+        restoreAccepted = true;
+        restoreResult.textContent = '{L("Restauration en cours. L’application redémarre automatiquement…", "Restoring backup. The application is restarting automatically…")}';
+        setOperationMessage(restoreResult.textContent);
+        // Le serveur ferme sa prise HTTP puis se relance dans le même conteneur.
+        // La restauration n'est terminée qu'après le retour du service.
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const deadline = Date.now() + 90000;
+        let restarted = false;
+        while (Date.now() < deadline) {{
+            try {{
+                const health = await fetch('/health?_=' + Date.now(), {{cache:'no-store'}});
+                if (health.ok) {{ restarted = true; break; }}
+            }} catch (_) {{ /* interruption HTTP normale pendant la relance */ }}
+            await new Promise(resolve => setTimeout(resolve, 1000));
+        }}
+        if (restarted) {{
+            // La restauration reprend directement sur une vue reconstruite
+            // à partir de la base restaurée, sans afficher l'ancien panneau.
+            window.location.replace('/?days=1&view=dashboard');
+            return;
+        }}
+        restoreResult.textContent = '{L("Le retour du service n’a pas été confirmé. Vérifiez le journal de l’application avant toute nouvelle restauration.", "The service has not been confirmed online. Check the application logs before attempting another restore.")}';
+        finishOperation(restoreResult.textContent, true);
+    }} catch (err) {{
+        restoreResult.textContent = String(err.message || err);
+        finishOperation(restoreResult.textContent, true);
+    }}
+    finally {{ if (!restoreAccepted) restorePrepareBtn.disabled = false; }}
+}});
+
+
 if (testEmailBtn) testEmailBtn.addEventListener('click', async () => {{
     const originalText = testEmailBtn.textContent;
     testEmailBtn.disabled = true;
     testEmailBtn.textContent = TXT.sending;
+    showOperation(UI_LANG === 'fr' ? 'Email de test' : 'Test email',
+        UI_LANG === 'fr' ? 'Envoi en cours…' : 'Sending…', 'email');
     try {{
         const params = new URLSearchParams(new FormData(settingsForm));
         const response = await fetch('/notifications/test', {{
@@ -9600,15 +10970,50 @@ if (testEmailBtn) testEmailBtn.addEventListener('click', async () => {{
             throw new Error(result.error || TXT.emailSendFailed);
         }}
         testEmailBtn.textContent = TXT.emailSent;
-        showToast(TXT.emailSent, 'success');
+        finishOperation(TXT.emailSent);
+        const generation = xwnOperationGeneration;
+        setTimeout(() => {{ if (generation === xwnOperationGeneration) hideOperation(); }}, 1800);
         setTimeout(() => {{
             testEmailBtn.textContent = originalText;
             testEmailBtn.disabled = false;
         }}, 1800);
     }} catch (err) {{
-        showToast(`${{TXT.emailTestImpossible}}: ${{err.message || err}}`, 'error');
+        finishOperation(`${{TXT.emailTestImpossible}}: ${{err.message || err}}`, true);
         testEmailBtn.textContent = originalText;
         testEmailBtn.disabled = false;
+    }}
+}});
+
+const backupForm = document.getElementById('backupForm');
+if (backupForm) backupForm.addEventListener('submit', async (e) => {{
+    e.preventDefault();
+    const button = backupForm.querySelector('.save-btn');
+    const originalText = button ? button.textContent : TXT.save;
+    if (button) {{
+        button.disabled = true;
+        button.textContent = TXT.saving;
+    }}
+    try {{
+        const response = await fetch('/backup/settings', {{
+            method:'POST', headers:{{
+                'Accept':'application/json',
+                'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'
+            }}, body:new URLSearchParams(new FormData(backupForm)).toString()
+        }});
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || TXT.saveFailed);
+        applyBackupStatus(result.status);
+        if (button) {{
+            button.textContent = TXT.saved;
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }}
+    }} catch(err) {{
+        showToast(`${{TXT.saveImpossible}}: ${{err.message || err}}`, 'error');
+    }} finally {{
+        if (button) {{
+            button.textContent = originalText;
+            button.disabled = false;
+        }}
     }}
 }});
 
@@ -9663,7 +11068,6 @@ if (settingsForm) settingsForm.addEventListener('submit', async (e) => {{
         if (digestSelect) digestSelect.dataset.savedValue = digestSelect.value;
         if (submitBtn) {{
             submitBtn.textContent = TXT.saved;
-            showToast(TXT.saved, 'success');
             setTimeout(() => {{
                 submitBtn.textContent = originalText;
                 submitBtn.disabled = false;
@@ -9685,40 +11089,163 @@ setInterval(refreshScanStatus, 5000);
 refreshBackupStatus();
 setInterval(refreshBackupStatus, 10000);
 
+// La page Paramètres masque ses autres enfants : sortir la confirmation du layout.
+const baselineConfirmModal = document.getElementById('baselineConfirmModal');
+if (baselineConfirmModal) document.body.appendChild(baselineConfirmModal);
+const baselineConfirmCountry = document.getElementById('baselineConfirmCountry');
+const baselineConfirmCancel = document.getElementById('baselineConfirmCancel');
+const baselineConfirmClose = document.getElementById('baselineConfirmClose');
+const baselineConfirmSubmit = document.getElementById('baselineConfirmSubmit');
+let baselinePendingCode = null;
+let baselinePreviousFocus = null;
+let baselineSubmitting = false;
+
+function closeBaselineConfirm() {{
+    if (!baselineConfirmModal || baselineSubmitting) return;
+    baselineConfirmModal.classList.remove('open');
+    baselineConfirmModal.setAttribute('aria-hidden', 'true');
+    baselinePendingCode = null;
+    if (baselinePreviousFocus && baselinePreviousFocus.isConnected) baselinePreviousFocus.focus();
+}}
+function openBaselineConfirm(code, label) {{
+    if (!baselineConfirmModal || baselineSubmitting) return;
+    baselinePendingCode = code;
+    baselinePreviousFocus = document.activeElement;
+    baselineConfirmCountry.textContent = label;
+    baselineConfirmModal.setAttribute('aria-hidden', 'false');
+    baselineConfirmModal.classList.add('open');
+    baselineConfirmCancel.focus();
+}}
+// Synchroniser les compteurs et les événements sans interrompre la vue courante.
+async function refreshAfterBaselineReset() {{
+    const url = new URL(location.href);
+    url.searchParams.set('days', String(activePeriod));
+    const response = await fetch(url.pathname + url.search, {{
+        cache: 'no-store', headers: {{'Accept': 'text/html'}}
+    }});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const remote = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const localStats = [...document.querySelectorAll('.xwn-interactive-stats .xwn-stat-button strong')];
+    const remoteStats = [...remote.querySelectorAll('.xwn-interactive-stats .xwn-stat-button strong')];
+    const remoteEvents = remote.getElementById('events');
+    const remoteSummary = remote.querySelector('.hero-sub');
+    if (!remoteEvents || !remoteSummary || localStats.length !== 6 || remoteStats.length !== 6)
+        throw new Error('Données du tableau de bord indisponibles');
+    localStats.forEach((element, index) => {{ element.textContent = remoteStats[index].textContent; }});
+    if (periodSummary) periodSummary.textContent = remoteSummary.textContent;
+    const scrollBefore = window.scrollY;
+    const eventScrollBefore = document.getElementById('xwnFullEvents')?.scrollTop || 0;
+    if (eventsContainer && eventsContainer.innerHTML !== remoteEvents.innerHTML)
+        eventsContainer.innerHTML = remoteEvents.innerHTML;
+    periodCache.clear();
+    periodCache.set(activePeriod, {{markup: remoteEvents.innerHTML, summary: remoteSummary.textContent}});
+    ++periodRequest;
+    refreshPeriodContent();
+    const eventPanel = document.getElementById('xwnFullEvents');
+    if (eventPanel) eventPanel.scrollTop = eventScrollBefore;
+    requestAnimationFrame(() => {{
+        if (document.body.dataset.xwnView !== 'dashboard') window.scrollTo(0, scrollBefore);
+    }});
+}}
+
+async function submitBaselineReset() {{
+    if (!baselinePendingCode || baselineSubmitting) return;
+    baselineSubmitting = true;
+    baselineConfirmSubmit.disabled = true;
+    const selectedCountry = baselinePendingCode;
+    const selectedLabel = baselineConfirmCountry.textContent.trim();
+    // Fermer la confirmation avant d'ouvrir la fenetre de suivi.
+    baselineSubmitting = false;
+    closeBaselineConfirm();
+    baselineSubmitting = true;
+    showOperation((UI_LANG === 'fr' ? 'Recréation de la référence — ' : 'Rebuilding baseline — ') + selectedLabel,
+        UI_LANG === 'fr' ? 'Protection et nettoyage de l’ancienne référence…' : 'Protecting and clearing previous baseline…', 'baseline');
+    xwnOperationCountry = selectedCountry;
+    xwnOperationToken = '';
+    xwnOperationFinishing = false;
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '/baseline/reset';
+    const country = document.createElement('input');
+    country.type = 'hidden';
+    country.name = 'country';
+    country.value = selectedCountry;
+    form.appendChild(country);
+    const daysInput = document.createElement('input');
+    daysInput.type = 'hidden';
+    daysInput.name = 'return_days';
+    daysInput.value = {days};
+    form.appendChild(daysInput);
+    const returnView = document.createElement('input');
+    returnView.type = 'hidden';
+    returnView.name = 'return_view';
+    returnView.value = 'settings';
+    form.appendChild(returnView);
+    try {{
+        const response = await fetch('/baseline/reset?ajax=1', {{
+            method: 'POST',
+            body: new URLSearchParams(new FormData(form)),
+            headers: {{'Accept': 'application/json'}}
+        }});
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || ('HTTP ' + response.status));
+
+        xwnOperationToken = result.token || '';
+        if (!xwnOperationToken) throw new Error('Identifiant de reconstruction absent');
+        setOperationMessage(result.scan_started
+            ? (UI_LANG === 'fr'
+                ? 'Ancienne référence nettoyée. Scan de reconstruction lancé automatiquement…'
+                : 'Previous baseline cleared. Rebuild scan started automatically…')
+            : (UI_LANG === 'fr'
+                ? 'Ancienne référence nettoyée. Scan de reconstruction en attente de disponibilité…'
+                : 'Previous baseline cleared. Rebuild scan waiting for availability…'));
+        // Le suivi continu est assure par /api/scan/status (toutes les 5 s).
+    }} catch (error) {{
+        console.error('Baseline reset failed:', error);
+        finishOperation(error.message && !error.message.startsWith('HTTP ')
+                ? error.message
+                : (UI_LANG === 'fr'
+                    ? 'La demande de reconstruction a échoué ou sa confirmation est indisponible.'
+                    : 'Baseline rebuild request failed or confirmation unavailable.'), true);
+    }} finally {{
+        baselineSubmitting = false;
+        baselineConfirmSubmit.disabled = false;
+    }}
+}}
+
 document.querySelectorAll('.baseline-reset-btn').forEach(btn => {{
     btn.addEventListener('click', () => {{
         const code = btn.dataset.baselineCountry || '';
         const label = btn.dataset.baselineLabel || code;
-        if (!code) return;
-        const ok = confirm(
-            `${{TXT.rebuildTitle}} ${{label}} ?\n\n` +
-            `${{TXT.rebuildBody1}} ` +
-            TXT.rebuildBody2
-        );
-        if (!ok) return;
-
-        const form = document.createElement('form');
-        form.method = 'post';
-        form.action = '/baseline/reset';
-        const country = document.createElement('input');
-        country.type = 'hidden';
-        country.name = 'country';
-        country.value = code;
-        form.appendChild(country);
-        const daysInput = document.createElement('input');
-        daysInput.type = 'hidden';
-        daysInput.name = 'return_days';
-        daysInput.value = {days};
-        form.appendChild(daysInput);
-        const returnView = document.createElement('input');
-        returnView.type = 'hidden';
-        returnView.name = 'return_view';
-        returnView.value = 'settings';
-        form.appendChild(returnView);
-        document.body.appendChild(form);
-        form.submit();
+        if (code) openBaselineConfirm(code, label);
     }});
 }});
+if (baselineConfirmCancel) baselineConfirmCancel.addEventListener('click', closeBaselineConfirm);
+if (baselineConfirmClose) baselineConfirmClose.addEventListener('click', closeBaselineConfirm);
+if (baselineConfirmSubmit) baselineConfirmSubmit.addEventListener('click', submitBaselineReset);
+if (baselineConfirmModal) {{
+    baselineConfirmModal.addEventListener('click', event => {{
+        if (event.target === baselineConfirmModal) closeBaselineConfirm();
+    }});
+    document.addEventListener('keydown', event => {{
+        if (!baselineConfirmModal.classList.contains('open')) return;
+        if (event.key === 'Escape') {{
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            closeBaselineConfirm();
+        }} else if (event.key === 'Tab') {{
+            const elements = [...baselineConfirmModal.querySelectorAll('button:not(:disabled)')];
+            if (!elements.length) return;
+            const first = elements[0];
+            const last = elements[elements.length - 1];
+            if (event.shiftKey && document.activeElement === first) {{
+                event.preventDefault(); last.focus();
+            }} else if (!event.shiftKey && document.activeElement === last) {{
+                event.preventDefault(); first.focus();
+            }}
+        }}
+    }}, true);
+}}
 
 document.querySelectorAll('.mini-select').forEach(btn => {{
     btn.addEventListener('click', () => {{
@@ -9986,6 +11513,55 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
+        if parsed.path == "/api/backup/download":
+            try:
+                filename = parse_qs(parsed.query).get("name", [""])[0]
+                path = resolve_restore_candidate(filename)
+                # O_NOFOLLOW prevents a symlink substitution between validation/open.
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(path, flags), "rb") as source:
+                    import stat
+                    info = os.fstat(source.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("Fichier de sauvegarde non valide")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+                    self.send_header("Content-Length", str(info.st_size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except (OSError, ValueError):
+                self.send_error(404, "Sauvegarde introuvable ou non autorisée")
+            return
+
+        if parsed.path in ("/api/backup/list", "/api/backup/check"):
+            try:
+                if parsed.path == "/api/backup/list":
+                    result = {"ok": True, "files": list_restore_candidates()}
+                else:
+                    name = parse_qs(parsed.query).get("name", [""])[0]
+                    result = inspect_restore_candidate(name)
+                status = 200 if result.get("ok") else 422
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                status = 400
+                result = {"ok": False, "error": safe_text(exc)[:180]}
+            payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if parsed.path == "/api/backup/status":
             payload = json.dumps(get_backup_status(), ensure_ascii=False).encode("utf-8")
             self.send_response(200)
@@ -9997,6 +11573,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/health":
+            if RESTORE_PENDING.is_set() or RESTORE_PENDING_PATH.exists():
+                self.send_error(503, "Restauration en cours")
+                return
             body = b"ok\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -10015,7 +11594,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             days = 1
 
-        body = render_page(days).encode("utf-8")
+        requested_view = safe_text(q.get("view", ["dashboard"])[0]).strip()
+        if requested_view not in ("dashboard", "news", "settings", "backups"):
+            requested_view = "dashboard"
+        body = render_page(days, requested_view).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -10025,8 +11607,55 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        if parsed.path not in ("/settings", "/baseline/reset", "/backup/run", "/scan/run", "/notifications/test", "/language"):
+        if parsed.path not in ("/backup/settings", "/settings", "/baseline/reset", "/backup/run", "/scan/run", "/notifications/test", "/language", "/backup/restore/prepare", "/backup/restore/upload", "/backup/restore/check-upload"):
             self.send_error(404)
+            return
+        if parsed.path in ("/backup/restore/prepare", "/backup/restore/upload", "/backup/restore/check-upload"):
+            try:
+                if self.headers.get("X-Restore-Request") != "1":
+                    raise ValueError("Requete de restauration non autorisee")
+                origin = self.headers.get("Origin", "")
+                if origin and urlparse(origin).netloc != self.headers.get("Host"):
+                    raise ValueError("Origine de restauration incorrecte")
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= RESTORE_MAX_UPLOAD + (1024 * 1024):
+                    raise ValueError("Taille du fichier ou de la requete incorrecte")
+                raw_bytes = self.rfile.read(length)
+                if parsed.path == "/backup/restore/prepare":
+                    form_restore = parse_qs(raw_bytes.decode("utf-8"))
+                    source_path = resolve_restore_candidate(form_restore.get("name", [""])[0])
+                    result = prepare_restore(source_path)
+                else:
+                    uploaded_path = read_restore_upload(self.headers.get("Content-Type", ""), raw_bytes)
+                    try:
+                        if parsed.path == "/backup/restore/check-upload":
+                            verify_sqlite_restore_file(uploaded_path)
+                            result = {"ok": True, "message": "Intégrité SQLite et schéma valides."}
+                        else:
+                            result = prepare_restore(uploaded_path)
+                    finally:
+                        uploaded_path.unlink(missing_ok=True)
+                code = 200
+            except (ValueError, sqlite3.Error, OSError) as exc:
+                code = 400
+                result = {"ok": False, "error": safe_text(exc)[:240]}
+            payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            if code == 200 and result.get("restarting"):
+                # Répondre complètement avant de fermer le serveur HTTP.
+                # shutdown() doit être appelé depuis un autre thread que serve_forever().
+                restart_timer = threading.Timer(0.5, self.server.shutdown)
+                restart_timer.daemon = True
+                restart_timer.start()
+            return
+        if RESTORE_PENDING.is_set() or RESTORE_PENDING_PATH.exists():
+            self.send_error(409, "Restauration en attente du redemarrage : modifications suspendues")
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -10047,7 +11676,7 @@ class Handler(BaseHTTPRequestHandler):
                 days = 1
             self.send_response(303)
             view = safe_text(form.get("return_view", ["dashboard"])[0]).strip()
-            if view not in ("dashboard", "news", "settings"):
+            if view not in ("dashboard", "news", "settings", "backups"):
                 view = "dashboard"
             self.send_header("Location", f"/?days={days}&view={view}")
             self.send_header("Cache-Control", "no-store")
@@ -10092,6 +11721,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
+        if parsed.path == "/backup/settings":
+            with LOCK:
+                with db() as conn:
+                    save_backup_settings(conn, form)
+                    conn.commit()
+            payload = json.dumps({"ok": True, "status": get_backup_status()}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if parsed.path == "/backup/run":
             with LOCK:
                 backup_result = create_db_backup("manual")
@@ -10117,13 +11760,50 @@ class Handler(BaseHTTPRequestHandler):
                         settings_summary = settings_ui_summary(conn)
                     else:
                         country = safe_text(form.get("country", [""])[0]).strip().upper()
-                        result = reset_country_baseline(conn, country)
+                        try:
+                            result = reset_country_baseline(conn, country)
+                        except (ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
+                            message = safe_text(exc)[:300]
+                            print(f"[ERREUR] Recreation reference refusee : {message}", flush=True)
+                            payload = json.dumps({"ok": False, "error": message}, ensure_ascii=False).encode("utf-8")
+                            self.send_response(409)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                            return
                         print(
                             f"[OK] Référence demandée pour {country_label(country)}: "
                             f"{result['categories']} catégorie(s), "
                             f"{result['events_deleted']} événement(s) nettoyé(s).",
                             flush=True
                         )
+
+            if parsed.path == "/baseline/reset":
+                # La transaction est terminee : lancer le scan sans attendre l'echeance.
+                # Si un scan est deja actif, le planificateur reprendra cette demande.
+                guard = baseline_guard_state()
+                request_token = guard["token"] if guard else ""
+                scan_started = start_scan("baseline")
+                SCAN_WAKE.set()
+                ajax = parse_qs(parsed.query).get("ajax", ["0"])[0] == "1"
+                if ajax:
+                    payload = json.dumps({
+                        "ok": True,
+                        "country": country,
+                        "categories": result["categories"],
+                        "events_deleted": result["events_deleted"],
+                        "token": request_token,
+                        "scan_started": scan_started,
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
 
             if parsed.path == "/settings":
                 ajax = parse_qs(parsed.query).get("ajax", ["0"])[0] == "1"
@@ -10150,7 +11830,7 @@ class Handler(BaseHTTPRequestHandler):
         if days not in (1, 7, 30):
             days = 1
         view = safe_text(form.get("return_view", ["dashboard"])[0]).strip()
-        if view not in ("dashboard", "news", "settings"):
+        if view not in ("dashboard", "news", "settings", "backups"):
             view = "dashboard"
         self.send_response(303)
         self.send_header("Location", f"/?days={days}&view={view}")
@@ -10168,7 +11848,16 @@ def loop():
         try:
             with db() as conn:
                 settings = get_scan_settings(conn)
-            if scan_is_due(settings) and not get_scan_status().get("running"):
+            state = baseline_guard_state()
+            if state is not None:
+                with db() as pending_conn:
+                    requested = get_meta(pending_conn, "last_manual_baseline_requested_at", "")
+                    attempted = get_meta(pending_conn, "scan_last_attempt", "")
+                if requested and (not attempted or attempted < requested):
+                    start_scan("baseline")
+                elif scan_is_due(settings) and not get_scan_status().get("running"):
+                    start_scan("auto")
+            elif scan_is_due(settings) and not get_scan_status().get("running"):
                 start_scan("auto")
 
             next_due = scan_next_due(settings)
@@ -10182,20 +11871,73 @@ def loop():
 
 def main():
     BASE.mkdir(parents=True, exist_ok=True)
-    init_db()
+    apply_pending_restore_on_startup()
+    # Pre-vol : ne pas ouvrir les traitements sur une base endommagee.
+    # En l'absence de corruption prouvee, ne jamais restaurer la copie de reference.
+    recover_corrupt_country_baseline()
+    try:
+        init_db()
+        # On ne declenche aucun scan avant d'avoir valide la restauration.
+        with closing(db()) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("Integrite SQLite incorrecte apres initialisation")
+    except Exception:
+        if read_restore_journal() == "protected":
+            print("[ALERTE] Echec initialisation restauree ; retour a l'ancienne base.", flush=True)
+            rollback_interrupted_restore()
+            init_db()
+        elif recover_corrupt_country_baseline():
+            init_db()
+        else:
+            raise
+
+    class AppHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            import sys
+            error = sys.exc_info()[1]
+            if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+                return
+            super().handle_error(request, client_address)
+
+    try:
+        server = AppHTTPServer(("0.0.0.0", int(CFG["port"])), Handler)
+        finalize_restore_after_boot()
+    except Exception:
+        if read_restore_journal() == "protected":
+            print("[ALERTE] Echec validation restauree ; retour a l'ancienne base.", flush=True)
+            rollback_interrupted_restore()
+            init_db()
+            # Un serveur lie peut rester utilisable apres le retour arriere.
+            if "server" not in locals():
+                server = AppHTTPServer(("0.0.0.0", int(CFG["port"])), Handler)
+        else:
+            raise
+
+    # Reprise apres redemarrage : terminer uniquement le nettoyage d'une
+    # reconstruction deja commitee. Une reconstruction encore en attente reste
+    # protegee jusqu'a un scan valide, meme si le reseau est indisponible.
+    try:
+        with closing(db()) as conn:
+            finish_country_baseline_guard(conn)
+    except Exception as guard_error:
+        print(f"[ALERTE] Protection reference conservee au demarrage : {guard_error}", flush=True)
 
     t = threading.Thread(target=loop, daemon=True)
     t.start()
-
     backup_thread = threading.Thread(target=backup_loop, daemon=True)
     backup_thread.start()
-
     email_thread = threading.Thread(target=email_digest_loop, daemon=True)
     email_thread.start()
 
-    server = ThreadingHTTPServer(("0.0.0.0", int(CFG["port"])), Handler)
     print(f"[OK] Page web prête sur le port {CFG['port']}", flush=True)
     server.serve_forever()
+    server.server_close()
+    if RESTORE_PENDING.is_set() and RESTORE_PENDING_PATH.exists():
+        # Le processus d'origine est remplacé, sans dépendance au socket Docker
+        # ni à la politique restart du conteneur. Aucune connexion/worker Python
+        # de l'ancien processus ne survit à execv().
+        print("[INFO] Restauration : relance automatique de l'application.", flush=True)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
 if __name__ == "__main__":
     main()
